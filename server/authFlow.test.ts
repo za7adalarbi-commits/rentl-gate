@@ -28,7 +28,7 @@ function extractCookiePair(setCookie: string): string {
   return setCookie.split(';')[0] ?? '';
 }
 
-test('auth cookie flow: login sets HttpOnly cookie, persists across refresh via cookie only, supports Bearer, and logout revokes both', async () => {
+test('auth cookie flow: login sets HttpOnly SameSite=Lax cookie, survives refresh, handles proxy Authorization injection, X-Session-Token, expiration, and logout revocation', async () => {
   const prevLock = store.auth.lockEnforced;
   const prevHash = store.auth.claimedAdminHash;
   const prevPasscode = process.env.ADMIN_PASSCODE;
@@ -49,16 +49,26 @@ test('auth cookie flow: login sets HttpOnly cookie, persists across refresh via 
       authenticated: boolean;
       lockEnforced: boolean;
       hasAdminPassword: boolean;
+      sessionStore: string;
     };
     assert.equal(statusAnonBody.authenticated, false);
     assert.equal(statusAnonBody.lockEnforced, true);
     assert.equal(statusAnonBody.hasAdminPassword, true);
+    assert.ok(statusAnonBody.sessionStore === 'postgresql' || statusAnonBody.sessionStore === 'memory');
 
-    // 2. Unauthenticated protected route returns 401
+    // 2. Unauthenticated protected route returns 401 AUTH_TOKEN_MISSING
     const ovAnon = await fetch(`${baseUrl}/api/overview`);
     assert.equal(ovAnon.status, 401);
+    assert.equal(((await ovAnon.json()) as { errorCode?: string }).errorCode, 'AUTH_TOKEN_MISSING');
 
-    // 3. Wrong password returns 401 and sets NO cookie
+    // 3. Invalid Bearer header without valid cookie returns 401 AUTH_SESSION_INVALID
+    const ovBadOnly = await fetch(`${baseUrl}/api/overview`, {
+      headers: { Authorization: 'Bearer invalid_bearer_token_123456' },
+    });
+    assert.equal(ovBadOnly.status, 401);
+    assert.equal(((await ovBadOnly.json()) as { errorCode?: string }).errorCode, 'AUTH_SESSION_INVALID');
+
+    // 4. Wrong password returns 401 and sets NO cookie
     const badLogin = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -68,7 +78,7 @@ test('auth cookie flow: login sets HttpOnly cookie, persists across refresh via 
     assert.equal(badLogin.headers.get('cache-control'), 'no-store');
     assert.equal(getSetCookieHeaders(badLogin).length, 0);
 
-    // 4. Correct password over plain HTTP sets HttpOnly; Path=/; SameSite=Lax without Domain
+    // 5. Correct password over plain HTTP sets HttpOnly; Path=/; SameSite=Lax without Domain
     const loginHttp = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -91,7 +101,7 @@ test('auth cookie flow: login sets HttpOnly cookie, persists across refresh via 
 
     const cookiePair = extractCookiePair(httpCookieHeader);
 
-    // 5. Simulate full page refresh: ONLY Cookie header (no Authorization header)
+    // 6. Simulate full page refresh: ONLY Cookie header (no Authorization header)
     const statusWithCookie = await fetch(`${baseUrl}/api/auth/status`, {
       headers: { Cookie: cookiePair },
     });
@@ -103,33 +113,57 @@ test('auth cookie flow: login sets HttpOnly cookie, persists across refresh via 
     });
     assert.equal(ovWithCookie.status, 200);
 
-    // 6. Bearer header alone also works
+    // 7. Reverse proxy replacing Authorization with a long gateway JWT must NOT break valid cookie session
+    const proxyJwt = `eyJhbGciOiJSUzI1NiJ9.${'a'.repeat(320)}.sig`;
+    const ovProxyWithCookie = await fetch(`${baseUrl}/api/overview`, {
+      headers: {
+        Authorization: `Bearer ${proxyJwt}`,
+        Cookie: cookiePair,
+      },
+    });
+    assert.equal(ovProxyWithCookie.status, 200);
+
+    // 8. Dedicated X-Session-Token header works even without cookie and with injected gateway JWT
+    const ovWithSessionHeader = await fetch(`${baseUrl}/api/overview`, {
+      headers: {
+        Authorization: `Bearer ${proxyJwt}`,
+        'X-Session-Token': loginBody.token,
+      },
+    });
+    assert.equal(ovWithSessionHeader.status, 200);
+
+    // 9. Bearer header alone also works
     const ovWithBearer = await fetch(`${baseUrl}/api/overview`, {
       headers: { Authorization: `Bearer ${loginBody.token}` },
     });
     assert.equal(ovWithBearer.status, 200);
 
-    // 7. Invalid explicit Bearer header must NOT silently fall back to cookie
-    const ovWithBadBearer = await fetch(`${baseUrl}/api/overview`, {
-      headers: {
-        Authorization: 'Bearer invalid_bearer_token_123456',
-        Cookie: cookiePair,
-      },
-    });
-    assert.equal(ovWithBadBearer.status, 401);
-
-    // 8. Cron endpoint MUST reject session cookies
+    // 10. Cron endpoint MUST reject session cookies and X-Session-Token
     const cronWithCookie = await fetch(`${baseUrl}/api/cron/sync`, {
-      headers: { Cookie: cookiePair },
+      headers: { Cookie: cookiePair, 'X-Session-Token': loginBody.token },
     });
     assert.equal(cronWithCookie.status, 401);
 
-    // 9. Logout revokes session and emits expired cookie
+    // 11. Expired session in cache/store is rejected with 401 AUTH_SESSION_INVALID
+    const expiredToken = `expired_tok_${'x'.repeat(32)}`;
+    store.auth.sessions.set(expiredToken, {
+      user: 'مدير العمليات',
+      role: 'admin',
+      createdAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
+    });
+    const ovExpired = await fetch(`${baseUrl}/api/overview`, {
+      headers: { 'X-Session-Token': expiredToken },
+    });
+    assert.equal(ovExpired.status, 401);
+    assert.equal(((await ovExpired.json()) as { errorCode?: string }).errorCode, 'AUTH_SESSION_INVALID');
+
+    // 12. Logout revokes session and emits expired cookie
     const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
       method: 'POST',
       headers: {
         Cookie: cookiePair,
         Authorization: `Bearer ${loginBody.token}`,
+        'X-Session-Token': loginBody.token,
       },
     });
     assert.equal(logoutRes.status, 200);
@@ -141,11 +175,16 @@ test('auth cookie flow: login sets HttpOnly cookie, persists across refresh via 
     assert.match(clearCookies[0], /\bHttpOnly\b/i);
     assert.match(clearCookies[0], /\bPath=\//i);
 
-    // 10. Both cookie and Bearer token are invalidated after logout
+    // 13. Cookie, X-Session-Token, and Bearer token are all invalidated after logout
     const ovAfterLogoutCookie = await fetch(`${baseUrl}/api/overview`, {
       headers: { Cookie: cookiePair },
     });
     assert.equal(ovAfterLogoutCookie.status, 401);
+
+    const ovAfterLogoutHeader = await fetch(`${baseUrl}/api/overview`, {
+      headers: { 'X-Session-Token': loginBody.token },
+    });
+    assert.equal(ovAfterLogoutHeader.status, 401);
 
     const ovAfterLogoutBearer = await fetch(`${baseUrl}/api/overview`, {
       headers: { Authorization: `Bearer ${loginBody.token}` },
@@ -162,41 +201,81 @@ test('auth cookie flow: login sets HttpOnly cookie, persists across refresh via 
   }
 });
 
-test('auth HTTPS proxy headers set Secure; SameSite=None cookie and CORS credentials without wildcard', async () => {
+test('auth cookie SameSite policy: SameSite=Lax; Secure on Vercel same-origin HTTPS, SameSite=None; Partitioned; Secure only when cross-site', async () => {
   const prevLock = store.auth.lockEnforced;
   const prevHash = store.auth.claimedAdminHash;
   const prevPasscode = process.env.ADMIN_PASSCODE;
+  const prevCors = process.env.CORS_ALLOWED_ORIGINS;
 
   delete process.env.ADMIN_PASSCODE;
+  process.env.CORS_ALLOWED_ORIGINS = 'https://embed.partner.example';
   store.auth.claimedAdminHash = hashPassword('VercelHttps!2026');
   store.auth.lockEnforced = true;
 
   const { server, baseUrl } = await startTestServer();
   try {
-    // HTTPS behind Vercel proxy sets Secure; SameSite=None; HttpOnly; Path=/
-    const loginHttps = await fetch(`${baseUrl}/api/auth/login`, {
+    // 1. Same-origin Vercel production HTTPS uses Secure; SameSite=Lax (NO SameSite=None, NO Domain)
+    const loginSameOrigin = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-Forwarded-Proto': 'https',
         'X-Forwarded-Host': 'topgun-demo.vercel.app',
         Origin: 'https://topgun-demo.vercel.app',
+        'Sec-Fetch-Site': 'same-origin',
       },
       body: JSON.stringify({ password: 'VercelHttps!2026' }),
     });
-    assert.equal(loginHttps.status, 200);
-    assert.equal(loginHttps.headers.get('access-control-allow-origin'), 'https://topgun-demo.vercel.app');
-    assert.equal(loginHttps.headers.get('access-control-allow-credentials'), 'true');
-    assert.notEqual(loginHttps.headers.get('access-control-allow-origin'), '*');
+    assert.equal(loginSameOrigin.status, 200);
+    assert.equal(loginSameOrigin.headers.get('access-control-allow-origin'), 'https://topgun-demo.vercel.app');
+    assert.equal(loginSameOrigin.headers.get('access-control-allow-credentials'), 'true');
+    assert.notEqual(loginSameOrigin.headers.get('access-control-allow-origin'), '*');
 
-    const httpsCookie = getSetCookieHeaders(loginHttps)[0] ?? '';
-    assert.match(httpsCookie, /\bSecure\b/i);
-    assert.match(httpsCookie, /\bSameSite=None\b/i);
-    assert.match(httpsCookie, /\bHttpOnly\b/i);
-    assert.match(httpsCookie, /\bPath=\//i);
-    assert.doesNotMatch(httpsCookie, /\bDomain=/i);
+    const sameOriginCookie = getSetCookieHeaders(loginSameOrigin)[0] ?? '';
+    assert.match(sameOriginCookie, /\bSecure\b/i);
+    assert.match(sameOriginCookie, /\bSameSite=Lax\b/i);
+    assert.doesNotMatch(sameOriginCookie, /\bSameSite=None\b/i);
+    assert.match(sameOriginCookie, /\bHttpOnly\b/i);
+    assert.match(sameOriginCookie, /\bPath=\//i);
+    assert.doesNotMatch(sameOriginCookie, /\bDomain=/i);
 
-    // CORS preflight allows credentials, X-Request-Id, and Idempotency-Key for same origin
+    // Logout on same-origin HTTPS emits matching Max-Age=0; Secure; SameSite=Lax
+    const logoutSameOrigin = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: {
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'topgun-demo.vercel.app',
+        Origin: 'https://topgun-demo.vercel.app',
+        'Sec-Fetch-Site': 'same-origin',
+        Cookie: extractCookiePair(sameOriginCookie),
+      },
+    });
+    assert.equal(logoutSameOrigin.status, 200);
+    const clearSameOrigin = getSetCookieHeaders(logoutSameOrigin)[0] ?? '';
+    assert.match(clearSameOrigin, /\bMax-Age=0\b/i);
+    assert.match(clearSameOrigin, /\bSecure\b/i);
+    assert.match(clearSameOrigin, /\bSameSite=Lax\b/i);
+
+    // 2. Genuinely cross-site HTTPS request emits Secure; SameSite=None; Partitioned
+    const loginCrossSite = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'topgun-demo.vercel.app',
+        Origin: 'https://embed.partner.example',
+        'Sec-Fetch-Site': 'cross-site',
+      },
+      body: JSON.stringify({ password: 'VercelHttps!2026' }),
+    });
+    assert.equal(loginCrossSite.status, 200);
+    const crossSiteCookie = getSetCookieHeaders(loginCrossSite)[0] ?? '';
+    assert.match(crossSiteCookie, /\bSecure\b/i);
+    assert.match(crossSiteCookie, /\bSameSite=None\b/i);
+    assert.match(crossSiteCookie, /\bPartitioned\b/i);
+    assert.doesNotMatch(crossSiteCookie, /\bDomain=/i);
+
+    // 3. CORS preflight allows credentials, X-Session-Token, X-Request-Id, and Idempotency-Key
     const preflightAllowed = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'OPTIONS',
       headers: {
@@ -209,10 +288,11 @@ test('auth HTTPS proxy headers set Secure; SameSite=None cookie and CORS credent
     assert.equal(preflightAllowed.status, 204);
     assert.equal(preflightAllowed.headers.get('access-control-allow-credentials'), 'true');
     const allowHeaders = preflightAllowed.headers.get('access-control-allow-headers') ?? '';
+    assert.match(allowHeaders, /X-Session-Token/i);
     assert.match(allowHeaders, /X-Request-Id/i);
     assert.match(allowHeaders, /Idempotency-Key/i);
 
-    // Disallowed origin preflight is rejected with 403 and no credentials header
+    // 4. Disallowed origin preflight is rejected with 403 and no credentials header
     const preflightBlocked = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'OPTIONS',
       headers: {
@@ -224,26 +304,13 @@ test('auth HTTPS proxy headers set Secure; SameSite=None cookie and CORS credent
     });
     assert.equal(preflightBlocked.status, 403);
     assert.equal(preflightBlocked.headers.get('access-control-allow-credentials'), null);
-
-    // Logout over HTTPS clears cookie with matching Secure; SameSite=None attributes
-    const cookiePair = extractCookiePair(httpsCookie);
-    const logoutHttps = await fetch(`${baseUrl}/api/auth/logout`, {
-      method: 'POST',
-      headers: {
-        'X-Forwarded-Proto': 'https',
-        Cookie: cookiePair,
-      },
-    });
-    assert.equal(logoutHttps.status, 200);
-    const clearHttpsCookie = getSetCookieHeaders(logoutHttps)[0] ?? '';
-    assert.match(clearHttpsCookie, /\bMax-Age=0\b/i);
-    assert.match(clearHttpsCookie, /\bSecure\b/i);
-    assert.match(clearHttpsCookie, /\bSameSite=None\b/i);
   } finally {
     store.auth.lockEnforced = prevLock;
     store.auth.claimedAdminHash = prevHash;
     if (prevPasscode === undefined) delete process.env.ADMIN_PASSCODE;
     else process.env.ADMIN_PASSCODE = prevPasscode;
+    if (prevCors === undefined) delete process.env.CORS_ALLOWED_ORIGINS;
+    else process.env.CORS_ALLOWED_ORIGINS = prevCors;
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
@@ -269,6 +336,7 @@ test('POST /api/auth/claim sets session cookie and enforces lock', async () => {
     const claimCookie = getSetCookieHeaders(claimRes)[0] ?? '';
     assert.match(claimCookie, /^topgun_session=[^;]+;/);
     assert.match(claimCookie, /\bHttpOnly\b/i);
+    assert.match(claimCookie, /\bSameSite=Lax\b/i);
 
     const claimBody = (await claimRes.json()) as { ok: boolean; token: string; lockEnforced: boolean };
     assert.equal(claimBody.ok, true);
@@ -295,11 +363,9 @@ test('client sessionEpoch increments on token changes and trims tokens', () => {
   assert.equal(getSessionToken(), 'tok_example_1234567890');
   assert.equal(getSessionEpoch(), startEpoch + 1);
 
-  // Setting the same token does not bump epoch
   setSessionToken('tok_example_1234567890');
   assert.equal(getSessionEpoch(), startEpoch + 1);
 
-  // Clearing increments epoch
   setSessionToken(null);
   assert.equal(getSessionToken(), null);
   assert.equal(getSessionEpoch(), startEpoch + 2);

@@ -440,6 +440,8 @@ export default function App() {
   const loadOverviewAndSettings = useCallback(async (): Promise<{
     ok: boolean;
     unauthorized?: boolean;
+    errorCode?: string;
+    errorMessage?: string;
   }> => {
     const requestEpoch = getSessionEpoch();
     try {
@@ -460,13 +462,22 @@ export default function App() {
         return { ok: false };
       }
       if (err instanceof ApiError && err.status === 401) {
+        const data = err.data as { errorCode?: string; error?: string } | undefined;
         setSessionToken(null);
         overviewEtagRef.current = null;
         setAuthStatus((prev) => ({ ...prev, authenticated: false, lockEnforced: true }));
-        return { ok: false, unauthorized: true };
+        return {
+          ok: false,
+          unauthorized: true,
+          errorCode: data?.errorCode,
+          errorMessage: data?.error,
+        };
       }
       setConnectionOnline(false);
-      return { ok: false };
+      return {
+        ok: false,
+        errorMessage: err instanceof Error ? err.message : undefined,
+      };
     }
   }, []);
 
@@ -679,7 +690,11 @@ export default function App() {
         setSessionToken(null);
         overviewEtagRef.current = null;
         setAuthStatus((prev) => ({ ...prev, authenticated: false, lockEnforced: true }));
-        setLoginError('تم قبول كلمة المرور لكن المتصفح لم يحتفظ بالجلسة. يرجى المحاولة مرة أخرى.');
+        setLoginError(
+          loaded.errorCode === 'AUTH_SESSION_INVALID'
+            ? 'تم التحقق من كلمة المرور لكن الخادم لم يجد الجلسة النشطة. تأكد من إعداد DATABASE_URL ثم حاول مرة أخرى.'
+            : 'تم قبول كلمة المرور لكن المتصفح لم يحتفظ بالجلسة. يرجى المحاولة مرة أخرى.',
+        );
         return;
       }
       setLoginPassword('');

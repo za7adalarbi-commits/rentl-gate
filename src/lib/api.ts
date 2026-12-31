@@ -184,6 +184,7 @@ async function executeFetchWithRetry<T>(
 
   if (memorySessionToken) {
     headers.Authorization = `Bearer ${memorySessionToken}`;
+    headers['X-Session-Token'] = memorySessionToken;
   }
 
   const startedAt = Date.now();
@@ -297,6 +298,7 @@ export async function apiRequestWithEtag<T>(
   };
   if (memorySessionToken) {
     headers.Authorization = `Bearer ${memorySessionToken}`;
+    headers['X-Session-Token'] = memorySessionToken;
   }
   if (etag) {
     headers['If-None-Match'] = etag;

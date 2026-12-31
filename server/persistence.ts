@@ -1684,85 +1684,108 @@ export async function persistClaimedAdminHash(passwordHash: string): Promise<voi
   );
 }
 
+const SESSION_TTL_SECONDS = Math.floor(SESSION_TTL_MS / 1000);
+const SESSION_MEMORY_CACHE_TTL_MS = 30_000;
+
 export async function createPersistentSession(
   rawToken: string,
   user: string,
   role: 'admin' | 'operator',
-): Promise<void> {
-  const createdAt = new Date().toISOString();
-  store.auth.sessions.set(rawToken, { user, role, createdAt });
+): Promise<{ user: string; role: 'admin' | 'operator'; createdAt: string; persistedToDb: boolean }> {
+  const token = rawToken.trim();
+  if (!token) {
+    throw new Error('Cannot create session with an empty token.');
+  }
 
   const pool = getPool();
-  if (!pool) return;
+  if (!pool) {
+    const createdAt = new Date().toISOString();
+    store.auth.sessions.set(token, { user, role, createdAt });
+    return { user, role, createdAt, persistedToDb: false };
+  }
+
   await ensureSchemaInitialized();
 
-  // Ensure admin user record exists and reuse its actual UUID for FK integrity
-  // (avoids sessions_user_id_fkey violations when an existing row has a different id)
+  // Atomically ensure the admin user exists and insert the session using PostgreSQL's own clock
+  // (avoids sessions_user_id_fkey mismatches and app-vs-DB clock skew).
   const fallbackHash = store.auth.claimedAdminHash ?? '';
-  const userRes = await pool.query<{ id: string }>(
-    `INSERT INTO users (id, email, full_name, password_hash, role, updated_at)
-     VALUES ($1, $2, $3, $4, $5, NOW())
-     ON CONFLICT (email) DO UPDATE SET updated_at = NOW()
-     RETURNING id`,
-    [ADMIN_USER_UUID, ADMIN_USER_EMAIL, user, fallbackHash, role],
-  );
-  const effectiveUserId = userRes.rows[0]?.id ?? ADMIN_USER_UUID;
-
-  const tokenHash = hashSessionToken(rawToken);
-  const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
-  await pool.query(
-    `INSERT INTO sessions (id, user_id, token_hash, expires_at)
-     VALUES (gen_random_uuid(), $1, $2, $3)
+  const tokenHash = hashSessionToken(token);
+  const insertRes = await trackedQuery<{ id: string; created_at: Date; expires_at: Date }>(
+    pool,
+    `WITH admin_user AS (
+       INSERT INTO users (id, email, full_name, password_hash, role, updated_at)
+       VALUES ($1, $2, $3, $4, $5, NOW())
+       ON CONFLICT (email) DO UPDATE SET updated_at = NOW()
+       RETURNING id
+     )
+     INSERT INTO sessions (id, user_id, token_hash, expires_at)
+     SELECT gen_random_uuid(), admin_user.id, $6, NOW() + make_interval(secs => $7)
+     FROM admin_user
      ON CONFLICT (token_hash) DO UPDATE SET
        expires_at = EXCLUDED.expires_at,
-       user_id = EXCLUDED.user_id`,
-    [effectiveUserId, tokenHash, expiresAt],
+       user_id = EXCLUDED.user_id
+     RETURNING id, created_at, expires_at`,
+    [ADMIN_USER_UUID, ADMIN_USER_EMAIL, user, fallbackHash, role, tokenHash, SESSION_TTL_SECONDS],
   );
+
+  if (insertRes.rows.length === 0) {
+    throw new Error('Session row was not persisted in PostgreSQL.');
+  }
+
+  const createdAt = safeTs(insertRes.rows[0].created_at, new Date().toISOString());
+  // Populate in-memory cache ONLY after PostgreSQL confirms the row exists
+  store.auth.sessions.set(token, { user, role, createdAt });
+  return { user, role, createdAt, persistedToDb: true };
 }
 
 export async function validatePersistentSession(
   rawToken: string | null,
+  options?: { bypassCache?: boolean },
 ): Promise<{ user: string; role: 'admin' | 'operator'; createdAt: string } | null> {
   const token = rawToken?.trim() ?? '';
   if (!token) return null;
 
-  const mem = store.auth.sessions.get(token);
-  if (mem) {
-    const createdMs = Date.parse(mem.createdAt);
-    if (Number.isFinite(createdMs) && Date.now() - createdMs > SESSION_TTL_MS) {
-      store.auth.sessions.delete(token);
-    } else {
-      return mem;
+  const pool = getPool();
+  const bypassCache = Boolean(options?.bypassCache && pool);
+
+  if (!bypassCache) {
+    const mem = store.auth.sessions.get(token);
+    if (mem) {
+      const createdMs = Date.parse(mem.createdAt);
+      const ageMs = Number.isFinite(createdMs) ? Date.now() - createdMs : 0;
+      if (Number.isFinite(createdMs) && ageMs > SESSION_TTL_MS) {
+        store.auth.sessions.delete(token);
+      } else if (!pool || !isServerless() || ageMs < SESSION_MEMORY_CACHE_TTL_MS) {
+        return mem;
+      }
     }
   }
 
-  const pool = getPool();
   if (!pool) return null;
 
-  try {
-    await ensureSchemaInitialized();
-    const tokenHash = hashSessionToken(token);
-    const res = await pool.query<{ full_name: string; role: string; created_at: Date }>(
-      `SELECT u.full_name, u.role, s.created_at
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = $1 AND s.expires_at > NOW()
-       LIMIT 1`,
-      [tokenHash],
-    );
-    if (res.rows.length === 0) return null;
-    const row = res.rows[0];
-    const session = {
-      user: row.full_name || 'مدير العمليات',
-      role: (row.role === 'operator' ? 'operator' : 'admin') as 'admin' | 'operator',
-      createdAt: safeTs(row.created_at),
-    };
-    store.auth.sessions.set(token, session);
-    return session;
-  } catch (err) {
-    logger.error('session_validation_failed', { error: err });
+  await ensureSchemaInitialized();
+  const tokenHash = hashSessionToken(token);
+  const res = await trackedQuery<{ full_name: string; role: string; created_at: Date }>(
+    pool,
+    `SELECT u.full_name, u.role, s.created_at
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = $1 AND s.expires_at > NOW()
+     LIMIT 1`,
+    [tokenHash],
+  );
+  if (res.rows.length === 0) {
+    store.auth.sessions.delete(token);
     return null;
   }
+  const row = res.rows[0];
+  const session = {
+    user: row.full_name || 'مدير العمليات',
+    role: (row.role === 'operator' ? 'operator' : 'admin') as 'admin' | 'operator',
+    createdAt: safeTs(row.created_at),
+  };
+  store.auth.sessions.set(token, session);
+  return session;
 }
 
 export async function deletePersistentSession(rawToken: string | null): Promise<void> {
@@ -1774,7 +1797,7 @@ export async function deletePersistentSession(rawToken: string | null): Promise<
   if (!pool) return;
   try {
     await ensureSchemaInitialized();
-    await pool.query(`DELETE FROM sessions WHERE token_hash = $1`, [hashSessionToken(token)]);
+    await trackedQuery(pool, `DELETE FROM sessions WHERE token_hash = $1`, [hashSessionToken(token)]);
   } catch (err) {
     logger.error('session_delete_failed', { error: err });
   }

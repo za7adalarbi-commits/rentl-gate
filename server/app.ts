@@ -694,7 +694,7 @@ app.use('/api', (req, res, next) => {
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Authorization, Content-Type, Accept, X-Requested-With, X-Request-Id, Idempotency-Key',
+        'Authorization, X-Session-Token, Content-Type, Accept, X-Requested-With, X-Request-Id, Idempotency-Key',
       );
       res.setHeader('Access-Control-Max-Age', '86400');
     } else if (req.method === 'OPTIONS') {
@@ -843,9 +843,10 @@ app.use(
   }),
 );
 
-// Session auth helpers (HttpOnly session cookie + optional Bearer token in client memory)
+// Session auth helpers (HttpOnly cookie primary + X-Session-Token / Bearer fallback)
 const SESSION_COOKIE_NAME = 'topgun_session';
 const SESSION_COOKIE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
+const SESSION_TOKEN_HEADER = 'x-session-token';
 const SESSION_TOKEN_PATTERN = /^[A-Za-z0-9._-]{16,256}$/;
 
 function parseCookieHeader(header: string | undefined): Record<string, string> {
@@ -879,8 +880,49 @@ function isHttpsRequest(req: Request): boolean {
   return isProduction();
 }
 
-function serializeSessionCookie(req: Request, token: string, maxAgeSeconds: number): string {
+function shouldUseSameSiteNone(req: Request): boolean {
+  const override = process.env.COOKIE_SAMESITE?.trim().toLowerCase();
+  if (override === 'none') return true;
+  if (override === 'lax' || override === 'strict') return false;
+
+  // Keep SameSite=Lax on same-origin deployments (including Vercel production & preview).
+  // Only opt into SameSite=None; Partitioned when a cross-site request actually requires it.
+  const secFetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+  if (secFetchSite === 'cross-site') return true;
+
+  const origin = String(req.headers.origin ?? '').trim();
+  const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      const requestHost = host.split(',')[0].trim().toLowerCase();
+      if (originHost && requestHost && originHost !== requestHost) {
+        return true;
+      }
+    } catch {
+      // Ignore malformed origin header
+    }
+  }
+
+  return false;
+}
+
+function getCookieAttributes(req: Request): {
+  secure: boolean;
+  sameSite: 'Lax' | 'None';
+  partitioned: boolean;
+} {
   const secure = isHttpsRequest(req);
+  const useNone = secure && shouldUseSameSiteNone(req);
+  return {
+    secure,
+    sameSite: useNone ? 'None' : 'Lax',
+    partitioned: useNone,
+  };
+}
+
+function serializeSessionCookie(req: Request, token: string, maxAgeSeconds: number): string {
+  const attrs = getCookieAttributes(req);
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
@@ -890,16 +932,24 @@ function serializeSessionCookie(req: Request, token: string, maxAgeSeconds: numb
   if (maxAgeSeconds <= 0) {
     parts.push('Expires=Thu, 01 Jan 1970 00:00:00 GMT');
   }
-  if (secure) {
-    parts.push('SameSite=None', 'Secure');
-  } else {
-    parts.push('SameSite=Lax');
+  if (attrs.secure) {
+    parts.push('Secure');
+  }
+  parts.push(`SameSite=${attrs.sameSite}`);
+  if (attrs.partitioned) {
+    parts.push('Partitioned');
   }
   return parts.join('; ');
 }
 
-function setSessionCookie(req: Request, res: Response, token: string): void {
+function setSessionCookie(req: Request, res: Response, token: string): {
+  secure: boolean;
+  sameSite: 'Lax' | 'None';
+  partitioned: boolean;
+} {
+  const attrs = getCookieAttributes(req);
   res.append('Set-Cookie', serializeSessionCookie(req, token, SESSION_COOKIE_MAX_AGE_SECONDS));
+  return attrs;
 }
 
 function clearSessionCookie(req: Request, res: Response): void {
@@ -912,19 +962,57 @@ function getBearerToken(req: Request): string | null {
   return auth.slice(7).trim();
 }
 
+function getSessionHeaderToken(req: Request): string | null {
+  const raw = req.headers[SESSION_TOKEN_HEADER];
+  const value = (Array.isArray(raw) ? raw[0] : raw)?.trim() ?? '';
+  return value && SESSION_TOKEN_PATTERN.test(value) ? value : null;
+}
+
 function getCookieSessionToken(req: Request): string | null {
   const cookies = parseCookieHeader(req.headers.cookie);
   const value = cookies[SESSION_COOKIE_NAME]?.trim() ?? '';
   return value && SESSION_TOKEN_PATTERN.test(value) ? value : null;
 }
 
-function getAuthToken(req: Request): string | null {
-  const auth = req.headers.authorization;
-  if (auth && auth.startsWith('Bearer ')) {
-    const bearer = auth.slice(7).trim();
-    return bearer && SESSION_TOKEN_PATTERN.test(bearer) ? bearer : null;
+function getAuthTokenCandidates(req: Request): string[] {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const add = (token: string | null) => {
+    if (token && !seen.has(token)) {
+      seen.add(token);
+      candidates.push(token);
+    }
+  };
+  // 1. Primary: HttpOnly cookie (immune to proxies replacing Authorization)
+  add(getCookieSessionToken(req));
+  // 2. Fallback: dedicated X-Session-Token header (also immune to gateway Authorization injection)
+  add(getSessionHeaderToken(req));
+  // 3. Fallback: explicit Authorization: Bearer header (API clients, curl, tests)
+  const bearer = getBearerToken(req);
+  if (bearer && SESSION_TOKEN_PATTERN.test(bearer)) {
+    add(bearer);
   }
-  return getCookieSessionToken(req);
+  return candidates;
+}
+
+async function resolveSessionFromRequest(
+  req: Request,
+  options?: { bypassCache?: boolean },
+): Promise<{
+  session: { user: string; role: 'admin' | 'operator'; createdAt: string } | null;
+  hasCandidates: boolean;
+}> {
+  const candidates = getAuthTokenCandidates(req);
+  if (candidates.length === 0) {
+    return { session: null, hasCandidates: false };
+  }
+  for (const token of candidates) {
+    const found = await validatePersistentSession(token, options);
+    if (found) {
+      return { session: found, hasCandidates: true };
+    }
+  }
+  return { session: null, hasCandidates: true };
 }
 
 const requireAuthIfEnforced = asyncHandler(async (req, res, next) => {
@@ -932,10 +1020,31 @@ const requireAuthIfEnforced = asyncHandler(async (req, res, next) => {
     next();
     return;
   }
-  const token = getAuthToken(req);
-  const session = await validatePersistentSession(token);
-  if (!session) {
-    res.status(401).json({ error: 'يتطلب هذا الإجراء تسجيل الدخول ببطاقة مشغل صالحة.' });
+  let resolved: {
+    session: { user: string; role: 'admin' | 'operator'; createdAt: string } | null;
+    hasCandidates: boolean;
+  };
+  try {
+    resolved = await resolveSessionFromRequest(req);
+  } catch (dbErr) {
+    logger.error('auth_middleware_db_unavailable', {
+      requestId: res.locals.requestId,
+      path: req.path,
+      error: dbErr,
+    });
+    res.status(503).json({
+      errorCode: 'AUTH_DB_UNAVAILABLE',
+      error: 'تعذّر التحقق من الجلسة في قاعدة البيانات مؤقتاً. يرجى المحاولة بعد قليل.',
+    });
+    return;
+  }
+  if (!resolved.session) {
+    res.status(401).json({
+      errorCode: resolved.hasCandidates ? 'AUTH_SESSION_INVALID' : 'AUTH_TOKEN_MISSING',
+      error: resolved.hasCandidates
+        ? 'انتهت صلاحية الجلسة أو أنها غير صالحة. يرجى تسجيل الدخول مرة أخرى.'
+        : 'يتطلب هذا الإجراء تسجيل الدخول ببطاقة مشغل صالحة.',
+    });
     return;
   }
   next();
@@ -972,8 +1081,21 @@ app.get(
   '/api/auth/status',
   asyncHandler(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    const token = getAuthToken(req);
-    const session = await validatePersistentSession(token);
+    let session: { user: string; role: 'admin' | 'operator'; createdAt: string } | null = null;
+    try {
+      const resolved = await resolveSessionFromRequest(req, { bypassCache: true });
+      session = resolved.session;
+    } catch (dbErr) {
+      logger.error('auth_status_db_unavailable', {
+        requestId: res.locals.requestId,
+        error: dbErr,
+      });
+      res.status(503).json({
+        errorCode: 'AUTH_DB_UNAVAILABLE',
+        error: 'تعذّر التحقق من الجلسة في قاعدة البيانات مؤقتاً. يرجى المحاولة بعد قليل.',
+      });
+      return;
+    }
     res.json({
       authenticated: !store.auth.lockEnforced || Boolean(session),
       lockEnforced: store.auth.lockEnforced,
@@ -981,6 +1103,7 @@ app.get(
       user: session?.user ?? 'مدير العمليات',
       role: session?.role ?? 'admin',
       databaseMode: getDatabaseMode(),
+      sessionStore: isDatabaseConfigured() ? 'postgresql' : 'memory',
       encryptionKeySource: isEncryptionKeyFromEnv() ? 'environment' : 'ephemeral_memory',
     });
   }),
@@ -1004,11 +1127,12 @@ app.post(
     const prevLock = store.auth.lockEnforced;
     const passwordHash = hashPassword(parsed.data.password);
     const sessionToken = generateSessionToken();
+    let created: { persistedToDb: boolean };
     try {
       store.auth.claimedAdminHash = passwordHash;
       store.auth.lockEnforced = true;
       await persistClaimedAdminHash(passwordHash);
-      await createPersistentSession(sessionToken, 'مدير العمليات', 'admin');
+      created = await createPersistentSession(sessionToken, 'مدير العمليات', 'admin');
     } catch (dbErr) {
       store.auth.claimedAdminHash = prevHash;
       store.auth.lockEnforced = prevLock;
@@ -1019,7 +1143,13 @@ app.post(
       });
       return;
     }
-    setSessionCookie(req, res, sessionToken);
+    const cookieAttrs = setSessionCookie(req, res, sessionToken);
+    logger.info('auth_claim_success', {
+      requestId: res.locals.requestId,
+      persistedToDb: created.persistedToDb,
+      cookieSecure: cookieAttrs.secure,
+      cookieSameSite: cookieAttrs.sameSite,
+    });
     addAuditLog('AUTH_ADMIN_CLAIMED', 'users', 'تم تفعيل حماية كلمة المرور المشفرة بـ scrypt للنظام.');
     await persistLatestAuditLog(store.auditLogs[0]);
     res.json({ ok: true, token: sessionToken, lockEnforced: true });
@@ -1047,9 +1177,13 @@ app.post(
       res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
       return;
     }
+    if (isServerless() && !isDatabaseConfigured()) {
+      logger.warn('auth_session_memory_only_in_serverless', { requestId: res.locals.requestId });
+    }
     const sessionToken = generateSessionToken();
+    let created: { persistedToDb: boolean };
     try {
-      await createPersistentSession(sessionToken, 'مدير العمليات', 'admin');
+      created = await createPersistentSession(sessionToken, 'مدير العمليات', 'admin');
     } catch (dbErr) {
       logger.error('auth_login_session_db_failed', { error: dbErr });
       res.status(503).json({
@@ -1058,7 +1192,14 @@ app.post(
       });
       return;
     }
-    setSessionCookie(req, res, sessionToken);
+    const cookieAttrs = setSessionCookie(req, res, sessionToken);
+    logger.info('auth_login_success', {
+      requestId: res.locals.requestId,
+      persistedToDb: created.persistedToDb,
+      cookieSecure: cookieAttrs.secure,
+      cookieSameSite: cookieAttrs.sameSite,
+      cookiePartitioned: cookieAttrs.partitioned,
+    });
     addAuditLog('AUTH_LOGIN_SUCCESS', 'sessions', 'تم تسجيل دخول مدير العمليات بنجاح.');
     await persistLatestAuditLog(store.auditLogs[0]);
     res.json({ ok: true, token: sessionToken, user: 'مدير العمليات', role: 'admin' });
@@ -1069,11 +1210,9 @@ app.post(
   '/api/auth/logout',
   asyncHandler(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    const tokens = new Set<string>();
+    const tokens = new Set<string>(getAuthTokenCandidates(req));
     const bearer = getBearerToken(req);
-    const cookieToken = getCookieSessionToken(req);
     if (bearer) tokens.add(bearer);
-    if (cookieToken) tokens.add(cookieToken);
     for (const token of tokens) {
       await deletePersistentSession(token);
     }
