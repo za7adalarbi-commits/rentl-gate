@@ -12,14 +12,21 @@ export function getConfiguredApiBaseUrl(): string {
   return RUNTIME_API_BASE;
 }
 
-// In-memory session bearer token (never stored in localStorage/sessionStorage for security)
+// In-memory session bearer token (complemented by HttpOnly session cookie; never stored in localStorage)
 let memorySessionToken: string | null = null;
+let sessionEpoch = 0;
+
+export function getSessionEpoch(): number {
+  return sessionEpoch;
+}
 
 export function setSessionToken(token: string | null): void {
-  memorySessionToken = token;
-  if (!token) {
+  const nextToken = token && token.trim() ? token.trim() : null;
+  if (nextToken !== memorySessionToken) {
+    sessionEpoch++;
     inFlightGetRequests.clear();
   }
+  memorySessionToken = nextToken;
 }
 
 export function getSessionToken(): string | null {
@@ -189,6 +196,7 @@ async function executeFetchWithRetry<T>(
         ...options,
         method,
         headers,
+        credentials: options.credentials ?? 'include',
         signal,
       });
       cleanup();
@@ -260,7 +268,7 @@ export async function apiRequest<T>(
   const canDedupe = method === 'GET' && options.dedupe !== false && !options.signal;
 
   if (canDedupe) {
-    const dedupeKey = `${method}:${targetUrl}:${memorySessionToken ? 'auth' : 'anon'}`;
+    const dedupeKey = `${method}:${targetUrl}:e${sessionEpoch}:${memorySessionToken ? 'auth' : 'anon'}`;
     const existing = inFlightGetRequests.get(dedupeKey);
     if (existing) {
       dedupHits++;
@@ -303,6 +311,7 @@ export async function apiRequestWithEtag<T>(
       ...options,
       method: 'GET',
       headers,
+      credentials: options.credentials ?? 'include',
       signal,
     });
     cleanup();

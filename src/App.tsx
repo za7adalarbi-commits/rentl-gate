@@ -27,7 +27,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { Booking, BookingSectionKey, SystemSettings } from './types';
-import { ApiError, apiRequest, apiRequestWithEtag, setSessionToken } from './lib/api';
+import { ApiError, apiRequest, apiRequestWithEtag, getSessionEpoch, setSessionToken } from './lib/api';
 import { DEFAULT_SYSTEM_SETTINGS } from './lib/defaultSettings';
 import { lazyWithRetry } from './lib/lazyWithRetry';
 import { formatZonedClock } from './lib/time';
@@ -298,11 +298,12 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   // Auth / Operator Session Lock state
+  const [authChecked, setAuthChecked] = useState(false);
   const [authStatus, setAuthStatus] = useState<{
     authenticated: boolean;
     lockEnforced: boolean;
     hasAdminPassword: boolean;
-  }>({ authenticated: true, lockEnforced: false, hasAdminPassword: false });
+  }>({ authenticated: false, lockEnforced: false, hasAdminPassword: false });
   const [loginPassword, setLoginPassword] = useState('');
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loggingIn, setLoggingIn] = useState(false);
@@ -368,11 +369,12 @@ export default function App() {
 
   // Keep URL pathname synced with active SPA page for direct links and refreshes on Vercel
   useEffect(() => {
+    if (!authChecked || (!authStatus.authenticated && authStatus.lockEnforced)) return;
     const targetPath = PAGE_PATHS[page];
     if (window.location.pathname !== targetPath) {
       window.history.pushState({ page }, '', targetPath);
     }
-  }, [page]);
+  }, [page, authChecked, authStatus.authenticated, authStatus.lockEnforced]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -415,41 +417,62 @@ export default function App() {
   }, []);
 
   const checkAuth = useCallback(async () => {
+    const requestEpoch = getSessionEpoch();
     try {
       const status = await apiRequest<{
         authenticated: boolean;
         lockEnforced: boolean;
         hasAdminPassword: boolean;
-      }>('/api/auth/status');
+      }>('/api/auth/status', { dedupe: false, cache: 'no-store' });
+      if (getSessionEpoch() !== requestEpoch) return false;
       setAuthStatus(status);
+      setAuthChecked(true);
       return status.authenticated;
     } catch {
+      if (getSessionEpoch() === requestEpoch) {
+        setConnectionOnline(false);
+        setAuthChecked(true);
+      }
       return false;
     }
   }, []);
 
-  const loadOverviewAndSettings = useCallback(async () => {
+  const loadOverviewAndSettings = useCallback(async (): Promise<{
+    ok: boolean;
+    unauthorized?: boolean;
+  }> => {
+    const requestEpoch = getSessionEpoch();
     try {
       const [ov, st] = await Promise.all([
-        apiRequest<OverviewPayload>('/api/overview'),
-        apiRequest<{ settings: SystemSettings }>('/api/settings'),
+        apiRequest<OverviewPayload>('/api/overview', { dedupe: false }),
+        apiRequest<{ settings: SystemSettings }>('/api/settings', { dedupe: false }),
       ]);
+      if (getSessionEpoch() !== requestEpoch) {
+        return { ok: false };
+      }
       setOverview(ov);
       writeCachedOverview(ov);
       setSettings(st.settings);
       setConnectionOnline(true);
+      return { ok: true };
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setAuthStatus((prev) => ({ ...prev, authenticated: false, lockEnforced: true }));
-      } else {
-        setConnectionOnline(false);
+      if (getSessionEpoch() !== requestEpoch) {
+        return { ok: false };
       }
+      if (err instanceof ApiError && err.status === 401) {
+        setSessionToken(null);
+        overviewEtagRef.current = null;
+        setAuthStatus((prev) => ({ ...prev, authenticated: false, lockEnforced: true }));
+        return { ok: false, unauthorized: true };
+      }
+      setConnectionOnline(false);
+      return { ok: false };
     }
   }, []);
 
   useEffect(() => {
     checkAuth().then((ok) => {
-      if (ok) loadOverviewAndSettings();
+      if (ok) void loadOverviewAndSettings();
     });
   }, [checkAuth, loadOverviewAndSettings]);
 
@@ -463,13 +486,14 @@ export default function App() {
       if (document.hidden) return;
       if (activeController) activeController.abort();
       const ctrl = new AbortController();
+      const requestEpoch = getSessionEpoch();
       activeController = ctrl;
 
       apiRequestWithEtag<OverviewPayload>('/api/overview', overviewEtagRef.current, {
         signal: ctrl.signal,
       })
         .then((res) => {
-          if (ctrl.signal.aborted) return;
+          if (ctrl.signal.aborted || getSessionEpoch() !== requestEpoch) return;
           overviewEtagRef.current = res.etag;
           if (!res.notModified) {
             setOverview(res.data);
@@ -478,8 +502,10 @@ export default function App() {
           setConnectionOnline(true);
         })
         .catch((err) => {
-          if (ctrl.signal.aborted) return;
+          if (ctrl.signal.aborted || getSessionEpoch() !== requestEpoch) return;
           if (err instanceof ApiError && err.status === 401) {
+            setSessionToken(null);
+            overviewEtagRef.current = null;
             setAuthStatus((prev) => ({ ...prev, authenticated: false, lockEnforced: true }));
           } else {
             setConnectionOnline(false);
@@ -626,17 +652,38 @@ export default function App() {
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!loginPassword.trim()) {
+      setLoginError('يرجى إدخال كلمة المرور.');
+      return;
+    }
     setLoggingIn(true);
     setLoginError(null);
     try {
-      const res = await apiRequest<{ token: string }>('/api/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ password: loginPassword }),
-      });
-      setSessionToken(res.token);
+      const res = await apiRequest<{ ok?: boolean; token?: string; user?: string; role?: string }>(
+        '/api/auth/login',
+        {
+          method: 'POST',
+          body: JSON.stringify({ password: loginPassword }),
+          cache: 'no-store',
+        },
+      );
+      if (!res || typeof res.token !== 'string' || res.token.trim().length < 16) {
+        setSessionToken(null);
+        setLoginError('تعذّر التحقق من الجلسة الصادرة من الخادم. يرجى المحاولة مرة أخرى.');
+        return;
+      }
+      overviewEtagRef.current = null;
+      setSessionToken(res.token.trim());
+      const loaded = await loadOverviewAndSettings();
+      if (loaded.unauthorized) {
+        setSessionToken(null);
+        overviewEtagRef.current = null;
+        setAuthStatus((prev) => ({ ...prev, authenticated: false, lockEnforced: true }));
+        setLoginError('تم قبول كلمة المرور لكن المتصفح لم يحتفظ بالجلسة. يرجى المحاولة مرة أخرى.');
+        return;
+      }
       setLoginPassword('');
       setAuthStatus((prev) => ({ ...prev, authenticated: true }));
-      await loadOverviewAndSettings();
       pushToast('تم فتح الجلسة بنجاح', 'success');
     } catch (err) {
       setLoginError(err instanceof Error ? err.message : 'كلمة المرور غير صحيحة');
@@ -648,10 +695,11 @@ export default function App() {
   const handleLockSession = async () => {
     setAccountMenuOpen(false);
     try {
-      await apiRequest('/api/auth/logout', { method: 'POST' });
+      await apiRequest('/api/auth/logout', { method: 'POST', cache: 'no-store' });
     } catch {
       // ignore
     }
+    overviewEtagRef.current = null;
     setSessionToken(null);
     if (authStatus.hasAdminPassword) {
       setAuthStatus((prev) => ({ ...prev, authenticated: false, lockEnforced: true }));
@@ -734,6 +782,22 @@ export default function App() {
     : overview?.systemStatus.sync === 'degraded'
       ? 'فشل / متأخرة'
       : 'محدثة';
+
+  // Wait for initial session check before flashing dashboard or lock screen
+  if (!authChecked) {
+    return (
+      <div className="flex min-h-screen items-center justify-center px-4">
+        <div className="glass-panel-strong flex items-center gap-3 rounded-2xl px-6 py-4">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--brand-primary)] font-display text-sm font-extrabold text-white">
+            TG
+          </div>
+          <div className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
+            جارٍ التحقق من الجلسة...
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   // Render Operator Lock Screen when session lock is enforced
   if (!authStatus.authenticated && authStatus.lockEnforced) {

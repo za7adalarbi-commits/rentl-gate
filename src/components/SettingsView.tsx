@@ -91,11 +91,16 @@ export function SettingsView({
     }
     setSavingAuth(true);
     try {
-      const res = await apiRequest<{ token: string }>('/api/auth/claim', {
+      const res = await apiRequest<{ token?: string }>('/api/auth/claim', {
         method: 'POST',
         body: JSON.stringify({ password: newPasscode }),
+        cache: 'no-store',
       });
-      setSessionToken(res.token);
+      if (!res || typeof res.token !== 'string' || res.token.trim().length < 16) {
+        onToast('تعذّر التحقق من الجلسة الصادرة من الخادم', 'error');
+        return;
+      }
+      setSessionToken(res.token.trim());
       setNewPasscode('');
       onToast('تم تفعيل حماية الجلسة وكلمة مرور المشغل بنجاح', 'success');
       onAuthChanged();

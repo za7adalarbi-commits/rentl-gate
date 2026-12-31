@@ -679,16 +679,23 @@ const allowedOrigins = getAllowedCorsOrigins();
 app.use('/api', (req, res, next) => {
   const origin = req.headers.origin;
   const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
-  const proto = (req.headers['x-forwarded-proto'] as string | undefined) || req.protocol || 'https';
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
   const sameOrigin = host ? `${proto}://${host.split(',')[0].trim()}` : null;
 
   if (origin) {
     const isAllowed = origin === sameOrigin || allowedOrigins.has(origin);
     if (isAllowed) {
       res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Accept, X-Requested-With');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Authorization, Content-Type, Accept, X-Requested-With, X-Request-Id, Idempotency-Key',
+      );
       res.setHeader('Access-Control-Max-Age', '86400');
     } else if (req.method === 'OPTIONS') {
       res.status(403).json({ error: 'النطاق غير مصرح به عبر CORS.' });
@@ -836,11 +843,88 @@ app.use(
   }),
 );
 
-// Session auth helpers (Bearer token held in client memory, never localStorage)
+// Session auth helpers (HttpOnly session cookie + optional Bearer token in client memory)
+const SESSION_COOKIE_NAME = 'topgun_session';
+const SESSION_COOKIE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
+const SESSION_TOKEN_PATTERN = /^[A-Za-z0-9._-]{16,256}$/;
+
+function parseCookieHeader(header: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const pair of header.split(';')) {
+    const idx = pair.indexOf('=');
+    if (idx <= 0) continue;
+    const key = pair.slice(0, idx).trim();
+    if (!key) continue;
+    const rawVal = pair.slice(idx + 1).trim();
+    try {
+      out[key] = decodeURIComponent(rawVal);
+    } catch {
+      out[key] = rawVal;
+    }
+  }
+  return out;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] ?? '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (forwardedProto) return forwardedProto === 'https';
+  if (req.secure) return true;
+  const origin = String(req.headers.origin ?? '').toLowerCase();
+  if (origin.startsWith('https://')) return true;
+  if (origin.startsWith('http://')) return false;
+  return isProduction();
+}
+
+function serializeSessionCookie(req: Request, token: string, maxAgeSeconds: number): string {
+  const secure = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`,
+  ];
+  if (maxAgeSeconds <= 0) {
+    parts.push('Expires=Thu, 01 Jan 1970 00:00:00 GMT');
+  }
+  if (secure) {
+    parts.push('SameSite=None', 'Secure');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  return parts.join('; ');
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  res.append('Set-Cookie', serializeSessionCookie(req, token, SESSION_COOKIE_MAX_AGE_SECONDS));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  res.append('Set-Cookie', serializeSessionCookie(req, '', 0));
+}
+
 function getBearerToken(req: Request): string | null {
   const auth = req.headers.authorization;
   if (!auth || !auth.startsWith('Bearer ')) return null;
   return auth.slice(7).trim();
+}
+
+function getCookieSessionToken(req: Request): string | null {
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const value = cookies[SESSION_COOKIE_NAME]?.trim() ?? '';
+  return value && SESSION_TOKEN_PATTERN.test(value) ? value : null;
+}
+
+function getAuthToken(req: Request): string | null {
+  const auth = req.headers.authorization;
+  if (auth && auth.startsWith('Bearer ')) {
+    const bearer = auth.slice(7).trim();
+    return bearer && SESSION_TOKEN_PATTERN.test(bearer) ? bearer : null;
+  }
+  return getCookieSessionToken(req);
 }
 
 const requireAuthIfEnforced = asyncHandler(async (req, res, next) => {
@@ -848,7 +932,7 @@ const requireAuthIfEnforced = asyncHandler(async (req, res, next) => {
     next();
     return;
   }
-  const token = getBearerToken(req);
+  const token = getAuthToken(req);
   const session = await validatePersistentSession(token);
   if (!session) {
     res.status(401).json({ error: 'يتطلب هذا الإجراء تسجيل الدخول ببطاقة مشغل صالحة.' });
@@ -887,7 +971,8 @@ app.post('/api/cron/sync', handleCronSync);
 app.get(
   '/api/auth/status',
   asyncHandler(async (req, res) => {
-    const token = getBearerToken(req);
+    res.setHeader('Cache-Control', 'no-store');
+    const token = getAuthToken(req);
     const session = await validatePersistentSession(token);
     res.json({
       authenticated: !store.auth.lockEnforced || Boolean(session),
@@ -904,6 +989,7 @@ app.get(
 app.post(
   '/api/auth/claim',
   asyncHandler(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const schema = z.object({ password: z.string().min(6, 'كلمة المرور يجب أن تكون 6 أحرف على الأقل') });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -933,6 +1019,7 @@ app.post(
       });
       return;
     }
+    setSessionCookie(req, res, sessionToken);
     addAuditLog('AUTH_ADMIN_CLAIMED', 'users', 'تم تفعيل حماية كلمة المرور المشفرة بـ scrypt للنظام.');
     await persistLatestAuditLog(store.auditLogs[0]);
     res.json({ ok: true, token: sessionToken, lockEnforced: true });
@@ -942,6 +1029,7 @@ app.post(
 app.post(
   '/api/auth/login',
   asyncHandler(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const schema = z.object({ password: z.string().min(1) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -970,6 +1058,7 @@ app.post(
       });
       return;
     }
+    setSessionCookie(req, res, sessionToken);
     addAuditLog('AUTH_LOGIN_SUCCESS', 'sessions', 'تم تسجيل دخول مدير العمليات بنجاح.');
     await persistLatestAuditLog(store.auditLogs[0]);
     res.json({ ok: true, token: sessionToken, user: 'مدير العمليات', role: 'admin' });
@@ -979,8 +1068,16 @@ app.post(
 app.post(
   '/api/auth/logout',
   asyncHandler(async (req, res) => {
-    const token = getBearerToken(req);
-    await deletePersistentSession(token);
+    res.setHeader('Cache-Control', 'no-store');
+    const tokens = new Set<string>();
+    const bearer = getBearerToken(req);
+    const cookieToken = getCookieSessionToken(req);
+    if (bearer) tokens.add(bearer);
+    if (cookieToken) tokens.add(cookieToken);
+    for (const token of tokens) {
+      await deletePersistentSession(token);
+    }
+    clearSessionCookie(req, res);
     if (store.auth.claimedAdminHash || getAdminPasscode()) {
       store.auth.lockEnforced = true;
     }
