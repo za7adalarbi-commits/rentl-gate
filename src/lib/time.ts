@@ -11,6 +11,50 @@ const CITY_LABELS: Record<string, string> = {
   'Africa/Cairo': 'Cairo',
 };
 
+const DEFAULT_SAFE_TIMEZONE = 'Asia/Riyadh';
+const timeZoneValidityCache = new Map<string, boolean>();
+
+export function isValidTimeZone(timeZone: unknown): timeZone is string {
+  if (typeof timeZone !== 'string') return false;
+  const trimmed = timeZone.trim();
+  if (!trimmed || trimmed.length > 64) return false;
+  const cached = timeZoneValidityCache.get(trimmed);
+  if (cached !== undefined) return cached;
+  let valid = false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
+    valid = true;
+  } catch {
+    valid = false;
+  }
+  timeZoneValidityCache.set(trimmed, valid);
+  return valid;
+}
+
+export function resolveSafeTimeZone(timeZone: unknown, fallback = DEFAULT_SAFE_TIMEZONE): string {
+  if (isValidTimeZone(timeZone)) return timeZone.trim();
+  return isValidTimeZone(fallback) ? fallback : 'UTC';
+}
+
+export function toValidIsoOrNull(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null;
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const d = new Date(trimmed);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  return null;
+}
+
 export function getTimezoneCityLabel(timeZone: string): string {
   return CITY_LABELS[timeZone] ?? timeZone.split('/').pop()?.replace(/_/g, ' ') ?? timeZone;
 }
@@ -26,8 +70,18 @@ export function formatZonedClock(
   _locale = 'en-GB',
   clockFormat: '12h' | '24h' = '24h',
 ): FormattedClock {
+  const tz = resolveSafeTimeZone(timeZone);
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) {
+    return {
+      time: '--:--:--',
+      date: '—',
+      weekday: '—',
+      offsetLabel: tz,
+      timeZone: tz,
+    };
+  }
   const timeFmt = new Intl.DateTimeFormat(clockFormat === '12h' ? 'en-US' : 'en-GB', {
-    timeZone,
+    timeZone: tz,
     numberingSystem: 'latn',
     hour: '2-digit',
     minute: '2-digit',
@@ -36,7 +90,7 @@ export function formatZonedClock(
   });
 
   const dateFmt = new Intl.DateTimeFormat('en-GB', {
-    timeZone,
+    timeZone: tz,
     calendar: 'gregory',
     numberingSystem: 'latn',
     day: '2-digit',
@@ -45,23 +99,23 @@ export function formatZonedClock(
   });
 
   const weekdayFmt = new Intl.DateTimeFormat('en-US', {
-    timeZone,
+    timeZone: tz,
     weekday: 'long',
   });
 
   const offsetFmt = new Intl.DateTimeFormat('en-US', {
-    timeZone,
+    timeZone: tz,
     timeZoneName: 'shortOffset',
   });
   const offsetPart =
-    offsetFmt.formatToParts(date).find((p) => p.type === 'timeZoneName')?.value ?? timeZone;
+    offsetFmt.formatToParts(date).find((p) => p.type === 'timeZoneName')?.value ?? tz;
 
   return {
     time: timeFmt.format(date),
     date: dateFmt.format(date),
     weekday: weekdayFmt.format(date),
     offsetLabel: offsetPart,
-    timeZone,
+    timeZone: tz,
   };
 }
 
@@ -74,17 +128,18 @@ const zonedTimeFmtCache = new Map<string, Intl.DateTimeFormat>();
 const zonedPartsFmtCache = new Map<string, Intl.DateTimeFormat>();
 
 function getZonedDateFmt(timeZone: string): Intl.DateTimeFormat {
-  let fmt = zonedDateFmtCache.get(timeZone);
+  const tz = resolveSafeTimeZone(timeZone);
+  let fmt = zonedDateFmtCache.get(tz);
   if (!fmt) {
     fmt = new Intl.DateTimeFormat('en-GB', {
-      timeZone,
+      timeZone: tz,
       calendar: 'gregory',
       numberingSystem: 'latn',
       day: '2-digit',
       month: 'short',
       year: 'numeric',
     });
-    zonedDateFmtCache.set(timeZone, fmt);
+    zonedDateFmtCache.set(tz, fmt);
   }
   return fmt;
 }
@@ -94,11 +149,12 @@ function getZonedTimeFmt(
   includeSeconds: boolean,
   clockFormat: '12h' | '24h',
 ): Intl.DateTimeFormat {
-  const key = `${timeZone}|${clockFormat}|${includeSeconds ? 1 : 0}`;
+  const tz = resolveSafeTimeZone(timeZone);
+  const key = `${tz}|${clockFormat}|${includeSeconds ? 1 : 0}`;
   let fmt = zonedTimeFmtCache.get(key);
   if (!fmt) {
     fmt = new Intl.DateTimeFormat(clockFormat === '12h' ? 'en-US' : 'en-GB', {
-      timeZone,
+      timeZone: tz,
       numberingSystem: 'latn',
       hour: '2-digit',
       minute: '2-digit',
@@ -111,17 +167,18 @@ function getZonedTimeFmt(
 }
 
 function getZonedPartsFmt(timeZone: string): Intl.DateTimeFormat {
-  let fmt = zonedPartsFmtCache.get(timeZone);
+  const tz = resolveSafeTimeZone(timeZone);
+  let fmt = zonedPartsFmtCache.get(tz);
   if (!fmt) {
     fmt = new Intl.DateTimeFormat('en-US', {
-      timeZone,
+      timeZone: tz,
       numberingSystem: 'latn',
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
       weekday: 'short',
     });
-    zonedPartsFmtCache.set(timeZone, fmt);
+    zonedPartsFmtCache.set(tz, fmt);
   }
   return fmt;
 }
@@ -132,10 +189,12 @@ export function formatZonedDateTime(
   includeSeconds = false,
   clockFormat: '12h' | '24h' = '24h',
 ): string {
+  if (!isoUtc) return '—';
   const date = new Date(isoUtc);
   if (Number.isNaN(date.getTime())) return '—';
-  const datePart = getZonedDateFmt(timeZone).format(date);
-  const timePart = getZonedTimeFmt(timeZone, includeSeconds, clockFormat).format(date);
+  const tz = resolveSafeTimeZone(timeZone);
+  const datePart = getZonedDateFmt(tz).format(date);
+  const timePart = getZonedTimeFmt(tz, includeSeconds, clockFormat).format(date);
   return `${datePart} — ${timePart}`;
 }
 
@@ -147,16 +206,12 @@ export function formatZonedTimeWithCity(
   timeZone: string,
   clockFormat: '12h' | '24h' = '12h',
 ): string {
+  if (!isoUtc) return '—';
   const date = new Date(isoUtc);
   if (Number.isNaN(date.getTime())) return '—';
-  const timePart = new Intl.DateTimeFormat(clockFormat === '12h' ? 'en-US' : 'en-GB', {
-    timeZone,
-    numberingSystem: 'latn',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: clockFormat === '12h',
-  }).format(date);
-  return `${timePart} — ${getTimezoneCityLabel(timeZone)}`;
+  const tz = resolveSafeTimeZone(timeZone);
+  const timePart = getZonedTimeFmt(tz, false, clockFormat).format(date);
+  return `${timePart} — ${getTimezoneCityLabel(tz)}`;
 }
 
 /**
@@ -212,7 +267,10 @@ export function getZonedDateParts(date: Date, timeZone: string): {
   day: number;
   weekday: number; // 0 = Sun ... 6 = Sat
 } {
-  const parts = getZonedPartsFmt(timeZone).formatToParts(date);
+  const safeDate =
+    date instanceof Date && !Number.isNaN(date.getTime()) ? date : new Date(0);
+  const tz = resolveSafeTimeZone(timeZone);
+  const parts = getZonedPartsFmt(tz).formatToParts(safeDate);
   const year = Number(parts.find((p) => p.type === 'year')?.value ?? 1970);
   const month = Number(parts.find((p) => p.type === 'month')?.value ?? 1);
   const day = Number(parts.find((p) => p.type === 'day')?.value ?? 1);
@@ -269,16 +327,18 @@ export function getZonedPeriodBounds(
   monthStartMs: number;
   monthEndMs: number;
 } {
-  const p = getZonedDateParts(refDate, timeZone);
-  const dayStartMs = zonedMidnightUtcMs(p.year, p.month, p.day, timeZone);
-  const dayEndMs = zonedMidnightUtcMs(p.year, p.month, p.day + 1, timeZone);
+  const tz = resolveSafeTimeZone(timeZone);
+  const safeRef = refDate instanceof Date && !Number.isNaN(refDate.getTime()) ? refDate : new Date();
+  const p = getZonedDateParts(safeRef, tz);
+  const dayStartMs = zonedMidnightUtcMs(p.year, p.month, p.day, tz);
+  const dayEndMs = zonedMidnightUtcMs(p.year, p.month, p.day + 1, tz);
 
   const diffFromWeekStart = (p.weekday - weekStartDay + 7) % 7;
-  const weekStartMs = zonedMidnightUtcMs(p.year, p.month, p.day - diffFromWeekStart, timeZone);
-  const weekEndMs = zonedMidnightUtcMs(p.year, p.month, p.day - diffFromWeekStart + 7, timeZone);
+  const weekStartMs = zonedMidnightUtcMs(p.year, p.month, p.day - diffFromWeekStart, tz);
+  const weekEndMs = zonedMidnightUtcMs(p.year, p.month, p.day - diffFromWeekStart + 7, tz);
 
-  const monthStartMs = zonedMidnightUtcMs(p.year, p.month, 1, timeZone);
-  const monthEndMs = zonedMidnightUtcMs(p.year, p.month + 1, 1, timeZone);
+  const monthStartMs = zonedMidnightUtcMs(p.year, p.month, 1, tz);
+  const monthEndMs = zonedMidnightUtcMs(p.year, p.month + 1, 1, tz);
 
   return { dayStartMs, dayEndMs, weekStartMs, weekEndMs, monthStartMs, monthEndMs };
 }
@@ -288,6 +348,7 @@ export function getZonedPeriodBounds(
  * Correctly handles month boundaries, year boundaries, and DST without UTC shifts.
  */
 export function getZonedDateKey(dateInput: Date | string, timeZone = 'Asia/Riyadh'): string {
+  if (!isValidTimeZone(timeZone)) return '';
   const date = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
   if (Number.isNaN(date.getTime())) return '';
   try {
@@ -322,10 +383,12 @@ export function isSameZonedDay(isoA: string, refDate: Date, timeZone: string): b
 }
 
 export function isSameZonedMonth(isoA: string, refDate: Date, timeZone: string): boolean {
+  if (!isoA || !(refDate instanceof Date) || Number.isNaN(refDate.getTime())) return false;
   const a = new Date(isoA);
   if (Number.isNaN(a.getTime())) return false;
-  const pa = getZonedDateParts(a, timeZone);
-  const pb = getZonedDateParts(refDate, timeZone);
+  const tz = resolveSafeTimeZone(timeZone);
+  const pa = getZonedDateParts(a, tz);
+  const pb = getZonedDateParts(refDate, tz);
   return pa.year === pb.year && pa.month === pb.month;
 }
 
@@ -335,10 +398,12 @@ export function isInZonedWeek(
   timeZone: string,
   weekStartDay: 0 | 1 | 6 = 0,
 ): boolean {
+  if (!isoA || !(refDate instanceof Date) || Number.isNaN(refDate.getTime())) return false;
   const target = new Date(isoA);
   if (Number.isNaN(target.getTime())) return false;
-  const refParts = getZonedDateParts(refDate, timeZone);
-  const targetParts = getZonedDateParts(target, timeZone);
+  const tz = resolveSafeTimeZone(timeZone);
+  const refParts = getZonedDateParts(refDate, tz);
+  const targetParts = getZonedDateParts(target, tz);
 
   const refDayIndex = Math.floor(
     Date.UTC(refParts.year, refParts.month - 1, refParts.day) / 86400000,

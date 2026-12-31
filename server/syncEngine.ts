@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { Booking, Customer, ReconciliationDiscrepancy, ReconciliationRecord, SyncJob } from '../src/types';
+import type { Booking, Customer, ReconciliationDiscrepancy, ReconciliationRecord, SyncJob } from '../src/types.ts';
 import {
   computeBookingFingerprint,
   detectBookingAnomalies,
@@ -15,14 +15,14 @@ import {
   mergeExtensionRecords,
   resolveOperationalClassification,
   shouldIncomingOverwriteLocal,
-} from '../src/lib/bookingRules';
+} from '../src/lib/bookingRules.ts';
 import {
   emitImmediatePendingNotification,
   emitUniqueNotification,
   reconcileBookingNotifications,
-} from '../src/lib/notifications';
-import { normalizePhoneForDedup } from '../src/lib/phone';
-import { addAuditLog, addBookingEvent, bumpBookingsGeneration, store } from './store';
+} from '../src/lib/notifications.ts';
+import { normalizePhoneForDedup } from '../src/lib/phone.ts';
+import { addAuditLog, addBookingEvent, bumpBookingsGeneration, store } from './store.ts';
 
 export interface SyncLookupIndexes {
   bookingIndexByNum: Map<string, number>;
@@ -36,8 +36,11 @@ export function buildSyncLookupIndexes(): SyncLookupIndexes {
   const bookingIndexBySrc = new Map<string, number>();
   for (let i = 0; i < store.bookings.length; i++) {
     const b = store.bookings[i];
-    bookingIndexByNum.set(b.bookingNumber.trim().toLowerCase(), i);
-    if (b.sourceId) bookingIndexBySrc.set(b.sourceId.trim().toLowerCase(), i);
+    if (!b) continue;
+    const numKey = typeof b.bookingNumber === 'string' ? b.bookingNumber.trim().toLowerCase() : '';
+    if (numKey) bookingIndexByNum.set(numKey, i);
+    const srcKey = typeof b.sourceId === 'string' ? b.sourceId.trim().toLowerCase() : '';
+    if (srcKey) bookingIndexBySrc.set(srcKey, i);
   }
   const customerByNationalId = new Map<string, Customer>();
   const customerByPhone = new Map<string, Customer>();
@@ -95,11 +98,14 @@ export function upsertBookingFromSource(
     return 'unchanged';
   }
   const nowIso = options?.nowIso ?? new Date().toISOString();
-  const incomingNumKey = incoming.bookingNumber.trim().toLowerCase();
-  const incomingSrcKey = (incoming.sourceId || '').trim().toLowerCase();
+  const incomingNumKey = typeof incoming?.bookingNumber === 'string' ? incoming.bookingNumber.trim().toLowerCase() : '';
+  const incomingSrcKey = typeof incoming?.sourceId === 'string' ? incoming.sourceId.trim().toLowerCase() : '';
+  if (!incomingNumKey && !incomingSrcKey) {
+    return 'unchanged';
+  }
   let existingIdx = -1;
   if (indexes) {
-    const byNum = indexes.bookingIndexByNum.get(incomingNumKey);
+    const byNum = incomingNumKey ? indexes.bookingIndexByNum.get(incomingNumKey) : undefined;
     if (byNum !== undefined && store.bookings[byNum]) {
       existingIdx = byNum;
     } else if (incomingSrcKey.length > 0) {
@@ -109,11 +115,15 @@ export function upsertBookingFromSource(
       }
     }
   } else {
-    existingIdx = store.bookings.findIndex(
-      (b) =>
-        b.bookingNumber.trim().toLowerCase() === incomingNumKey ||
-        (incomingSrcKey.length > 0 && (b.sourceId || '').trim().toLowerCase() === incomingSrcKey),
-    );
+    existingIdx = store.bookings.findIndex((b) => {
+      if (!b) return false;
+      const bNum = typeof b.bookingNumber === 'string' ? b.bookingNumber.trim().toLowerCase() : '';
+      const bSrc = typeof b.sourceId === 'string' ? b.sourceId.trim().toLowerCase() : '';
+      return (
+        (incomingNumKey.length > 0 && bNum === incomingNumKey) ||
+        (incomingSrcKey.length > 0 && bSrc === incomingSrcKey)
+      );
+    });
   }
 
   // Ensure customer exists or link by nationalId / normalized phone (never by name alone)
@@ -344,6 +354,12 @@ export function upsertBookingFromSource(
     ...current,
     ...(isOlderIncoming ? {} : linkedBooking),
     id: current.id, // Preserve internal UUID
+    bookingNumber: (!isOlderIncoming && linkedBooking.bookingNumber?.trim()) || current.bookingNumber,
+    sourceId: (!isOlderIncoming && linkedBooking.sourceId?.trim()) || current.sourceId,
+    createdAt: (!isOlderIncoming && linkedBooking.createdAt?.trim()) || current.createdAt,
+    pickupAt: (!isOlderIncoming && linkedBooking.pickupAt?.trim()) || current.pickupAt,
+    dropoffAt: (!isOlderIncoming && linkedBooking.dropoffAt?.trim()) || current.dropoffAt,
+    sourceUpdatedAt: (!isOlderIncoming && linkedBooking.sourceUpdatedAt?.trim()) || current.sourceUpdatedAt,
     bookingStatus: isOlderIncoming
       ? current.bookingStatus
       : isDriverDeliveredNow
@@ -357,6 +373,8 @@ export function upsertBookingFromSource(
     customerPhone: (!isOlderIncoming ? linkedBooking.customerPhone : '') || current.customerPhone,
     customerNationalId: (!isOlderIncoming ? linkedBooking.customerNationalId : undefined) ?? current.customerNationalId,
     customerEmail: (!isOlderIncoming ? linkedBooking.customerEmail : undefined) ?? current.customerEmail,
+    pickupLocation: (!isOlderIncoming && linkedBooking.pickupLocation?.trim()) || current.pickupLocation,
+    returnLocation: (!isOlderIncoming && linkedBooking.returnLocation?.trim()) || current.returnLocation,
     vehicle: mergedVehicle,
     payment: mergedPayment,
     notes: (!isOlderIncoming ? linkedBooking.notes : undefined) ?? current.notes,

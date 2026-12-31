@@ -4,8 +4,8 @@ import type {
   DashboardMetrics,
   PriorityActionItem,
   SystemSettings,
-} from '../types';
-import { formatCallNumber } from './phone';
+} from '../types.ts';
+import { formatCallNumber } from './phone.ts';
 import {
   compareZonedCalendarDay,
   formatArabicDuration,
@@ -14,7 +14,7 @@ import {
   isInZonedWeek,
   isSameZonedDay,
   isSameZonedMonth,
-} from './time';
+} from './time.ts';
 
 export const REJECTION_REASON_UNAVAILABLE = 'سبب الرفض غير متوفر في البيانات الرسمية';
 export const CANCELLATION_REASON_UNAVAILABLE = 'سبب الإلغاء غير متوفر في البيانات الرسمية';

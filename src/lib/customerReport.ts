@@ -1,6 +1,6 @@
-import type { Booking, BookingEvent, Customer } from '../types';
-import { BOOKING_STATUS_LABELS } from './bookingRules';
-import { formatZonedDateTime } from './time';
+import type { Booking, BookingEvent, Customer } from '../types.ts';
+import { BOOKING_STATUS_LABELS } from './bookingRules.ts';
+import { formatZonedDateTime } from './time.ts';
 
 export interface CustomerReportStats {
   totalBookings: number;

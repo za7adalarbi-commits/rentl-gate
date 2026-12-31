@@ -1,4 +1,4 @@
-import { resolveApiUrl, sanitizePublicApiUrl } from './apiUrl';
+import { resolveApiUrl, sanitizePublicApiUrl } from './apiUrl.ts';
 
 declare const __TOP_GUN_API_URL__: string | undefined;
 

@@ -1,4 +1,4 @@
-import type { Booking, DashboardMetrics, PriorityActionItem, SystemNotification } from '../types';
+import type { Booking, DashboardMetrics, PriorityActionItem, SystemNotification } from '../types.ts';
 import {
   getEffectiveReturnDateIso,
   isBookingAwaitingPickup,
@@ -13,9 +13,9 @@ import {
   isPreviousDayOverdue,
   isTerminalExcludedFromOverdue,
   isVerifiedPickupOrActiveRental,
-} from './bookingRules';
-import { isStrictlyCreatedReservation } from './createdReservations';
-import { formatEnglishDuration } from './time';
+} from './bookingRules.ts';
+import { isStrictlyCreatedReservation } from './createdReservations.ts';
+import { formatEnglishDuration } from './time.ts';
 
 export type RadarCategory =
   | 'overdue'

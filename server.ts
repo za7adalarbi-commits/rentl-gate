@@ -2,9 +2,9 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app } from './server/app';
-import { isDatabaseConfigured, isProduction } from './server/env';
-import { logger } from './server/logger';
+import { app } from './server/app.ts';
+import { isDatabaseConfigured, isProduction } from './server/env.ts';
+import { logger } from './server/logger.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -39,6 +39,14 @@ async function startServer() {
     });
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  logger.error('unhandled_promise_rejection', { error: reason instanceof Error ? reason : String(reason) });
+});
+
+process.on('uncaughtException', (err) => {
+  logger.error('uncaught_exception', { error: err });
+});
 
 startServer().catch((err) => {
   logger.error('server_boot_failed', { error: err });

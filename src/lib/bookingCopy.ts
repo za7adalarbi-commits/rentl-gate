@@ -1,4 +1,4 @@
-import type { Booking, SystemSettings } from '../types';
+import type { Booking, SystemSettings } from '../types.ts';
 import {
   BOOKING_STATUS_LABELS,
   EXECUTION_STATUS_LABELS,
@@ -9,9 +9,9 @@ import {
   isDropoffOverdue,
   isPickedUpRawStatus,
   isPickupOverdue,
-} from './bookingRules';
-import { formatCallNumber } from './phone';
-import { formatArabicDuration, formatDualZonedTimes, formatZonedDateTime } from './time';
+} from './bookingRules.ts';
+import { formatCallNumber } from './phone.ts';
+import { formatArabicDuration, formatDualZonedTimes, formatZonedDateTime } from './time.ts';
 
 export type BookingCopyScope =
   | 'full'

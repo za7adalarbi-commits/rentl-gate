@@ -1,6 +1,6 @@
-import type { AdvancedFilterQuery, Booking, FilterCondition } from '../types';
-import { convertArabicDigits } from './phone';
-import { toZonedDateKey } from './plainArabic';
+import type { AdvancedFilterQuery, Booking, FilterCondition } from '../types.ts';
+import { convertArabicDigits } from './phone.ts';
+import { toZonedDateKey } from './plainArabic.ts';
 
 export function createEmptyFilterQuery(): AdvancedFilterQuery {
   return {

@@ -14,15 +14,26 @@ import type {
   SyncJob,
   SystemNotification,
   SystemSettings,
-} from '../src/types';
-import { isDriverDeliveredStatus, mergeExtensionRecords } from '../src/lib/bookingRules';
-import { isStrictlyCreatedReservation } from '../src/lib/createdReservations';
-import { compareOfficialReservationOrder } from '../src/lib/reservationOrder';
-import { type EncryptedPayload, hashPassword } from './crypto';
-import { ensureSchemaInitialized, getPool, hashSessionToken, toStableUuid, trackedQuery } from './db';
-import { getAdminPasscode, isDatabaseConfigured, isServerless } from './env';
-import { logger } from './logger';
-import { store } from './store';
+} from '../src/types.ts';
+import { isDriverDeliveredStatus, mergeExtensionRecords } from '../src/lib/bookingRules.ts';
+import { isStrictlyCreatedReservation } from '../src/lib/createdReservations.ts';
+import { compareOfficialReservationOrder } from '../src/lib/reservationOrder.ts';
+import { toValidIsoOrNull } from '../src/lib/time.ts';
+import { type EncryptedPayload, hashPassword } from './crypto.ts';
+import { ensureSchemaInitialized, getPool, hashSessionToken, toStableUuid, trackedQuery } from './db.ts';
+import { getAdminPasscode, isDatabaseConfigured, isServerless } from './env.ts';
+import { logger } from './logger.ts';
+import { store } from './store.ts';
+
+const EPOCH_ISO = new Date(0).toISOString();
+
+function safeTs(value: unknown, fallback = EPOCH_ISO): string {
+  return toValidIsoOrNull(value) ?? fallback;
+}
+
+function safeTsOrNull(value: unknown): string | null {
+  return toValidIsoOrNull(value);
+}
 
 const ADMIN_USER_EMAIL = 'admin@topgun.local';
 const ADMIN_USER_UUID = toStableUuid('user:admin@topgun.local');
@@ -64,13 +75,14 @@ async function seedDatabaseFromMemoryStore(): Promise<void> {
           c.nationalId ?? null,
           c.email ?? null,
           JSON.stringify(c.mergedFromIds ?? []),
-          c.createdAt,
-          c.updatedAt,
+          safeTs(c.createdAt),
+          safeTs(c.updatedAt),
         ],
       );
     }
 
     for (const b of store.bookings) {
+      if (!b || !b.id || !b.bookingNumber) continue;
       await client.query(
         `INSERT INTO bookings (
            id, booking_number, source_id, customer_id, booking_status, raw_status,
@@ -90,19 +102,19 @@ async function seedDatabaseFromMemoryStore(): Promise<void> {
         [
           toStableUuid(b.id),
           b.bookingNumber,
-          b.sourceId,
+          b.sourceId ?? '',
           toStableUuid(b.customerId),
           b.bookingStatus,
           b.rawStatus ?? b.bookingStatus,
           b.pickupExecutionStatus,
           b.dropoffExecutionStatus,
           b.extensionStatus,
-          b.createdAt,
-          b.pickupAt,
-          b.dropoffAt,
-          b.originalDropoffAt ?? null,
-          b.sourceUpdatedAt,
-          b.dataFingerprint,
+          safeTs(b.createdAt),
+          safeTs(b.pickupAt),
+          safeTs(b.dropoffAt),
+          safeTsOrNull(b.originalDropoffAt),
+          safeTs(b.sourceUpdatedAt),
+          b.dataFingerprint ?? '',
           b.pickupLocation ?? null,
           b.returnLocation ?? null,
           b.vehicle ? JSON.stringify(b.vehicle) : null,
@@ -110,7 +122,7 @@ async function seedDatabaseFromMemoryStore(): Promise<void> {
           b.discounts ? JSON.stringify(b.discounts) : null,
           JSON.stringify(b),
           b.dataIntegrityIssue ?? null,
-          b.missingFromSourceAt ?? null,
+          safeTsOrNull(b.missingFromSourceAt),
         ],
       );
     }
@@ -128,7 +140,7 @@ async function seedDatabaseFromMemoryStore(): Promise<void> {
           ev.actor,
           ev.previousValue ?? null,
           ev.newValue ?? null,
-          ev.createdAt,
+          safeTs(ev.createdAt),
         ],
       );
     }
@@ -151,8 +163,8 @@ async function seedDatabaseFromMemoryStore(): Promise<void> {
           j.type,
           j.status,
           j.targetParam ?? null,
-          j.startedAt,
-          j.finishedAt ?? null,
+          safeTs(j.startedAt),
+          safeTsOrNull(j.finishedAt),
           j.durationMs,
           j.totalDiscovered,
           j.processedCount,
@@ -172,7 +184,7 @@ async function seedDatabaseFromMemoryStore(): Promise<void> {
         `INSERT INTO sync_checkpoints (scope_key, cursor_value, records_count, updated_at)
          VALUES ($1, $2, $3, $4)
          ON CONFLICT (scope_key) DO NOTHING`,
-        [scopeKey, cp.cursor, cp.recordsCount, cp.updatedAt],
+        [scopeKey, cp.cursor, cp.recordsCount, safeTs(cp.updatedAt)],
       );
     }
 
@@ -193,11 +205,11 @@ async function seedDatabaseFromMemoryStore(): Promise<void> {
           n.title,
           n.message,
           n.bookingId ? toStableUuid(n.bookingId) : null,
-          n.scheduledFor ?? null,
-          n.readAt ?? null,
-          n.acknowledgedAt ?? null,
-          n.cancelledAt ?? null,
-          n.createdAt,
+          safeTsOrNull(n.scheduledFor),
+          safeTsOrNull(n.readAt),
+          safeTsOrNull(n.acknowledgedAt),
+          safeTsOrNull(n.cancelledAt),
+          safeTs(n.createdAt),
           JSON.stringify(n),
         ],
       );
@@ -370,13 +382,18 @@ async function hydrateStoreFromDatabase(): Promise<void> {
     trackedQuery(pool, `SELECT payload_json FROM system_health_checks ORDER BY service ASC`),
   ]);
 
-  const [incidentsRes, reconcileRes, mergesRes, auditRes, adminUserRes] = await Promise.all([
+  const [incidentsRes, reconcileRes, mergesRes, auditRes] = await Promise.all([
     trackedQuery(pool, `SELECT payload_json FROM incidents ORDER BY updated_at DESC`),
     trackedQuery(pool, `SELECT payload_json FROM reconciliations ORDER BY checked_at DESC LIMIT 25`),
     trackedQuery(pool, `SELECT payload_json FROM customer_merges ORDER BY merged_at DESC LIMIT 50`),
     trackedQuery(pool, `SELECT id, action, actor, target_type, target_id, summary, created_at FROM audit_logs ORDER BY created_at DESC LIMIT 200`),
-    trackedQuery(pool, `SELECT password_hash FROM users WHERE email = $1 LIMIT 1`, [ADMIN_USER_EMAIL]),
   ]);
+
+  const adminUserRes = await trackedQuery(
+    pool,
+    `SELECT password_hash FROM users WHERE email = $1 LIMIT 1`,
+    [ADMIN_USER_EMAIL],
+  );
 
   store.customers = customersRes.rows.map((r) => ({
     id: r.id,
@@ -386,8 +403,8 @@ async function hydrateStoreFromDatabase(): Promise<void> {
     nationalId: r.national_id ?? undefined,
     email: r.email ?? undefined,
     mergedFromIds: Array.isArray(r.merged_from_ids) ? r.merged_from_ids : undefined,
-    createdAt: new Date(r.created_at).toISOString(),
-    updatedAt: new Date(r.updated_at).toISOString(),
+    createdAt: safeTs(r.created_at),
+    updatedAt: safeTs(r.updated_at),
   }));
 
   store.bookings = bookingsRes.rows
@@ -427,23 +444,19 @@ async function hydrateStoreFromDatabase(): Promise<void> {
       for (const r of extRes.rows) {
         const rec: BookingExtensionRecord = {
           id: r.id,
-          extendedAt: new Date(r.extended_at_utc).toISOString(),
-          previousDropoffAt: new Date(r.previous_dropoff_at_utc).toISOString(),
-          newDropoffAt: new Date(r.new_dropoff_at_utc).toISOString(),
-          requestedNewDropoffAt: r.requested_new_dropoff_at_utc
-            ? new Date(r.requested_new_dropoff_at_utc).toISOString()
-            : undefined,
-          confirmedOfficialDate: r.confirmed_official_date_utc
-            ? new Date(r.confirmed_official_date_utc).toISOString()
-            : undefined,
+          extendedAt: safeTs(r.extended_at_utc),
+          previousDropoffAt: safeTs(r.previous_dropoff_at_utc),
+          newDropoffAt: safeTs(r.new_dropoff_at_utc),
+          requestedNewDropoffAt: safeTsOrNull(r.requested_new_dropoff_at_utc) ?? undefined,
+          confirmedOfficialDate: safeTsOrNull(r.confirmed_official_date_utc) ?? undefined,
           durationHours: Number(r.duration_hours || 0),
           amount: r.amount !== null && r.amount !== undefined ? Number(r.amount) : undefined,
           currency: r.currency ?? undefined,
           status: r.status as BookingExtensionRecord['status'],
           source: r.source as BookingExtensionRecord['source'],
-          confirmedAt: r.confirmed_at_utc ? new Date(r.confirmed_at_utc).toISOString() : undefined,
+          confirmedAt: safeTsOrNull(r.confirmed_at_utc) ?? undefined,
           apiReference: r.api_reference ?? undefined,
-          recordedAt: new Date(r.recorded_at_utc).toISOString(),
+          recordedAt: safeTs(r.recorded_at_utc),
           note: r.note ?? undefined,
           actor: r.actor ?? undefined,
           targetField: (r.target_field === 'pickupAt' ? 'pickupAt' : 'dropoffAt') as BookingExtensionRecord['targetField'],
@@ -476,7 +489,7 @@ async function hydrateStoreFromDatabase(): Promise<void> {
     actor: r.actor,
     previousValue: r.previous_value ?? undefined,
     newValue: r.new_value ?? undefined,
-    createdAt: new Date(r.created_at).toISOString(),
+    createdAt: safeTs(r.created_at),
   }));
 
   if (syncJobsRes.rows.length > 0) {
@@ -490,7 +503,7 @@ async function hydrateStoreFromDatabase(): Promise<void> {
     for (const r of checkpointsRes.rows) {
       nextCp[r.scope_key] = {
         cursor: r.cursor_value,
-        updatedAt: new Date(r.updated_at).toISOString(),
+        updatedAt: safeTs(r.updated_at),
         recordsCount: Number(r.records_count || 0),
       };
     }
@@ -530,8 +543,8 @@ async function hydrateStoreFromDatabase(): Promise<void> {
       name: r.name,
       shared: Boolean(r.shared),
       query: r.query_json as SavedFilter['query'],
-      createdAt: new Date(r.created_at).toISOString(),
-      updatedAt: new Date(r.updated_at).toISOString(),
+      createdAt: safeTs(r.created_at),
+      updatedAt: safeTs(r.updated_at),
     }));
   }
 
@@ -575,7 +588,7 @@ async function hydrateStoreFromDatabase(): Promise<void> {
       targetType: r.target_type,
       targetId: r.target_id ?? undefined,
       summary: r.summary,
-      createdAt: new Date(r.created_at).toISOString(),
+      createdAt: safeTs(r.created_at),
     }));
   }
 
@@ -719,13 +732,13 @@ export async function persistBooking(b: Booking): Promise<void> {
         b.pickupExecutionStatus,
         b.dropoffExecutionStatus,
         b.extensionStatus,
-        b.createdAt || new Date(0).toISOString(),
-        b.pickupAt || new Date(0).toISOString(),
-        b.dropoffAt || new Date(0).toISOString(),
-        b.originalDropoffAt ?? null,
-        b.actualPickupAt ?? null,
-        b.actualDropoffAt ?? null,
-        b.sourceUpdatedAt || new Date(0).toISOString(),
+        safeTs(b.createdAt),
+        safeTs(b.pickupAt),
+        safeTs(b.dropoffAt),
+        safeTsOrNull(b.originalDropoffAt),
+        safeTsOrNull(b.actualPickupAt),
+        safeTsOrNull(b.actualDropoffAt),
+        safeTs(b.sourceUpdatedAt),
         b.dataFingerprint,
         b.pickupLocation ?? null,
         b.returnLocation ?? null,
@@ -737,7 +750,7 @@ export async function persistBooking(b: Booking): Promise<void> {
         b.rejection ? JSON.stringify(b.rejection) : null,
         JSON.stringify(b),
         b.dataIntegrityIssue ?? null,
-        b.missingFromSourceAt ?? null,
+        safeTsOrNull(b.missingFromSourceAt),
       ],
     );
   });
@@ -835,61 +848,94 @@ export async function persistBookingsBatch(bookings: Booking[]): Promise<void> {
     const dedup = new Map<string, Booking>();
     const seenUuids = new Set<string>();
     for (const b of bookings) {
+      if (!b || !b.id || typeof b.bookingNumber !== 'string' || !b.bookingNumber.trim()) continue;
       const uuid = toStableUuid(b.id);
       if (seenUuids.has(uuid)) continue;
-      dedup.set(b.bookingNumber.toLowerCase(), b);
+      dedup.set(b.bookingNumber.trim().toLowerCase(), b);
       seenUuids.add(uuid);
     }
     const uniqueList = Array.from(dedup.values()).map((b) => [toStableUuid(b.id), b] as const);
+    if (uniqueList.length === 0) return;
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      // Guard against bookings_pkey collision when an existing row changes booking_number upstream
+      // Non-destructively reconcile booking_number collisions without EVER deleting existing reservations
       const incomingUuids = uniqueList.map(([uuid]) => uuid);
       const existingByUuid = await client.query<{ id: string; booking_number: string }>(
         `SELECT id, booking_number FROM bookings WHERE id = ANY($1::uuid[])`,
         [incomingUuids],
       );
+      const targetList: Array<readonly [string, Booking]> = [...uniqueList];
       if (existingByUuid.rows.length > 0) {
-        const targetByUuid = new Map(uniqueList.map(([uuid, b]) => [uuid, b.bookingNumber]));
-        for (const row of existingByUuid.rows) {
-          const nextNum = targetByUuid.get(row.id);
-          if (nextNum && row.booking_number.toLowerCase() !== nextNum.toLowerCase()) {
-            await client.query(
-              `DELETE FROM bookings WHERE LOWER(booking_number) = LOWER($1) AND id <> $2::uuid`,
-              [nextNum, row.id],
-            );
-            await client.query(
-              `UPDATE bookings SET booking_number = $1, updated_at = NOW() WHERE id = $2::uuid`,
-              [nextNum, row.id],
-            );
+        const targetByUuid = new Map(uniqueList.map(([uuid, b]) => [uuid, b]));
+        const conflictingNumbers = new Set<string>();
+        const candidateNumbers = existingByUuid.rows
+          .map((row) => targetByUuid.get(row.id)?.bookingNumber?.trim())
+          .filter((n): n is string => Boolean(n));
+        if (candidateNumbers.length > 0) {
+          const holdersRes = await client.query<{ id: string; booking_number: string }>(
+            `SELECT id, booking_number FROM bookings WHERE LOWER(booking_number) = ANY($1::text[])`,
+            [candidateNumbers.map((n) => n.toLowerCase())],
+          );
+          const holderByLower = new Map(
+            holdersRes.rows.map((r) => [r.booking_number.toLowerCase(), r.id]),
+          );
+          for (const row of existingByUuid.rows) {
+            const incoming = targetByUuid.get(row.id);
+            const nextNum = incoming?.bookingNumber?.trim();
+            if (!nextNum || row.booking_number.toLowerCase() === nextNum.toLowerCase()) continue;
+            const holderId = holderByLower.get(nextNum.toLowerCase());
+            if (holderId && holderId !== row.id) {
+              // Preserve both reservations intact; update existing row via ON CONFLICT (booking_number) on the target record
+              logger.warn('booking_number_conflict_preserved', {
+                existingId: row.id,
+                holderId,
+                previousNumber: row.booking_number,
+                incomingNumber: nextNum,
+              });
+              conflictingNumbers.add(row.id);
+            } else {
+              await client.query(
+                `UPDATE bookings SET booking_number = $1, updated_at = NOW() WHERE id = $2::uuid`,
+                [nextNum, row.id],
+              );
+              holderByLower.set(nextNum.toLowerCase(), row.id);
+            }
+          }
+        }
+        if (conflictingNumbers.size > 0) {
+          for (let i = 0; i < targetList.length; i++) {
+            const [uuid, b] = targetList[i];
+            if (conflictingNumbers.has(uuid)) {
+              targetList[i] = [toStableUuid(`${b.id}:${b.bookingNumber}`), b] as const;
+            }
           }
         }
       }
       const chunkSize = 70;
-      for (let i = 0; i < uniqueList.length; i += chunkSize) {
-        const chunk = uniqueList.slice(i, i + chunkSize);
+      for (let i = 0; i < targetList.length; i += chunkSize) {
+        const chunk = targetList.slice(i, i + chunkSize);
         const values: unknown[] = [];
         const placeholders = chunk.map(([uuid, b], idx) => {
           const base = idx * 28;
           values.push(
             uuid,
-            b.bookingNumber,
-            b.sourceId,
+            b.bookingNumber.trim(),
+            b.sourceId ?? '',
             toStableUuid(b.customerId),
             b.bookingStatus,
             b.rawStatus ?? null,
             b.pickupExecutionStatus,
             b.dropoffExecutionStatus,
             b.extensionStatus,
-            b.createdAt || new Date(0).toISOString(),
-            b.pickupAt || new Date(0).toISOString(),
-            b.dropoffAt || new Date(0).toISOString(),
-            b.originalDropoffAt ?? null,
-            b.actualPickupAt ?? null,
-            b.actualDropoffAt ?? null,
-            b.sourceUpdatedAt || new Date(0).toISOString(),
-            b.dataFingerprint,
+            safeTs(b.createdAt),
+            safeTs(b.pickupAt),
+            safeTs(b.dropoffAt),
+            safeTsOrNull(b.originalDropoffAt),
+            safeTsOrNull(b.actualPickupAt),
+            safeTsOrNull(b.actualDropoffAt),
+            safeTs(b.sourceUpdatedAt),
+            b.dataFingerprint ?? '',
             b.pickupLocation ?? null,
             b.returnLocation ?? null,
             b.vehicle?.companyName ?? null,
@@ -900,7 +946,7 @@ export async function persistBookingsBatch(bookings: Booking[]): Promise<void> {
             b.rejection ? JSON.stringify(b.rejection) : null,
             JSON.stringify(b),
             b.dataIntegrityIssue ?? null,
-            b.missingFromSourceAt ?? null,
+            safeTsOrNull(b.missingFromSourceAt),
           );
           return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 8}, $${base + 9}, $${base + 10}, $${base + 11}, $${base + 12}, $${base + 13}, $${base + 14}, $${base + 15}, $${base + 16}, $${base + 17}, $${base + 18}, $${base + 19}, $${base + 20}, $${base + 21}::jsonb, $${base + 22}::jsonb, $${base + 23}::jsonb, $${base + 24}::jsonb, $${base + 25}::jsonb, $${base + 26}::jsonb, $${base + 27}, $${base + 28})`;
         });
@@ -1438,6 +1484,8 @@ export async function auditDatabaseDuplicates(): Promise<{
   duplicateCustomerPhones: Array<{ key: string; count: number }>;
   totalBookingsInDb: number;
   totalCustomersInDb: number;
+  degraded?: boolean;
+  error?: string;
 }> {
   const pool = getPool();
   if (!pool) {
@@ -1449,43 +1497,61 @@ export async function auditDatabaseDuplicates(): Promise<{
       totalCustomersInDb: 0,
     };
   }
-  const [dupNumbers, dupSources, dupPhones, counts] = await Promise.all([
-    pool.query<{ key: string; count: string }>(
-      `SELECT LOWER(booking_number) AS key, COUNT(*)::text AS count
-       FROM bookings
-       GROUP BY LOWER(booking_number)
-       HAVING COUNT(*) > 1
-       LIMIT 100`,
-    ),
-    pool.query<{ key: string; count: string }>(
-      `SELECT LOWER(source_id) AS key, COUNT(*)::text AS count
-       FROM bookings
-       WHERE source_id IS NOT NULL AND source_id <> ''
-       GROUP BY LOWER(source_id)
-       HAVING COUNT(*) > 1
-       LIMIT 100`,
-    ),
-    pool.query<{ key: string; count: string }>(
-      `SELECT phone_normalized AS key, COUNT(*)::text AS count
-       FROM customers
-       WHERE phone_normalized IS NOT NULL AND phone_normalized <> ''
-       GROUP BY phone_normalized
-       HAVING COUNT(*) > 1
-       LIMIT 100`,
-    ),
-    pool.query<{ bookings: string; customers: string }>(
-      `SELECT
-         (SELECT COUNT(*)::text FROM bookings) AS bookings,
-         (SELECT COUNT(*)::text FROM customers) AS customers`,
-    ),
-  ]);
-  return {
-    duplicateBookingNumbers: dupNumbers.rows.map((r) => ({ key: r.key, count: Number(r.count) })),
-    duplicateSourceIds: dupSources.rows.map((r) => ({ key: r.key, count: Number(r.count) })),
-    duplicateCustomerPhones: dupPhones.rows.map((r) => ({ key: r.key, count: Number(r.count) })),
-    totalBookingsInDb: Number(counts.rows[0]?.bookings ?? 0),
-    totalCustomersInDb: Number(counts.rows[0]?.customers ?? 0),
-  };
+  try {
+    await ensureSchemaInitialized();
+    const [dupNumbers, dupSources, dupPhones, counts] = await Promise.all([
+      trackedQuery<{ key: string; count: string }>(
+        pool,
+        `SELECT LOWER(booking_number) AS key, COUNT(*)::text AS count
+         FROM bookings
+         GROUP BY LOWER(booking_number)
+         HAVING COUNT(*) > 1
+         LIMIT 100`,
+      ),
+      trackedQuery<{ key: string; count: string }>(
+        pool,
+        `SELECT LOWER(source_id) AS key, COUNT(*)::text AS count
+         FROM bookings
+         WHERE source_id IS NOT NULL AND source_id <> ''
+         GROUP BY LOWER(source_id)
+         HAVING COUNT(*) > 1
+         LIMIT 100`,
+      ),
+      trackedQuery<{ key: string; count: string }>(
+        pool,
+        `SELECT phone_normalized AS key, COUNT(*)::text AS count
+         FROM customers
+         WHERE phone_normalized IS NOT NULL AND phone_normalized <> ''
+         GROUP BY phone_normalized
+         HAVING COUNT(*) > 1
+         LIMIT 100`,
+      ),
+      trackedQuery<{ bookings: string; customers: string }>(
+        pool,
+        `SELECT
+           (SELECT COUNT(*)::text FROM bookings) AS bookings,
+           (SELECT COUNT(*)::text FROM customers) AS customers`,
+      ),
+    ]);
+    return {
+      duplicateBookingNumbers: dupNumbers.rows.map((r) => ({ key: r.key, count: Number(r.count) })),
+      duplicateSourceIds: dupSources.rows.map((r) => ({ key: r.key, count: Number(r.count) })),
+      duplicateCustomerPhones: dupPhones.rows.map((r) => ({ key: r.key, count: Number(r.count) })),
+      totalBookingsInDb: Number(counts.rows[0]?.bookings ?? 0),
+      totalCustomersInDb: Number(counts.rows[0]?.customers ?? 0),
+    };
+  } catch (err) {
+    logger.error('audit_database_duplicates_failed', { error: err });
+    return {
+      duplicateBookingNumbers: [],
+      duplicateSourceIds: [],
+      duplicateCustomerPhones: [],
+      totalBookingsInDb: 0,
+      totalCustomersInDb: 0,
+      degraded: true,
+      error: 'تعذّر فحص التكرارات في قاعدة البيانات مؤقتاً.',
+    };
+  }
 }
 
 export async function persistBookingEventsBatch(events: BookingEvent[]): Promise<void> {
@@ -1533,6 +1599,17 @@ export async function persistBookingExtension(
   await runPersist('persistBookingExtension', async () => {
     const pool = getPool();
     if (!pool) return;
+    const bookingUuid = toStableUuid(bookingId);
+    const extUuid = toStableUuid(ext.id);
+    const existing = await pool.query<{ id: string }>(
+      `SELECT id FROM booking_extensions
+       WHERE id = $1
+          OR (booking_id = $2 AND $3::text IS NOT NULL AND api_reference = $3)
+          OR (booking_id = $2 AND $4::text IS NOT NULL AND idempotency_key = $4)
+       LIMIT 1`,
+      [extUuid, bookingUuid, ext.apiReference ?? null, ext.idempotencyKey ?? null],
+    );
+    const targetId = existing.rows[0]?.id ?? extUuid;
     await pool.query(
       `INSERT INTO booking_extensions (
          id, booking_id, extended_at_utc, previous_dropoff_at_utc, new_dropoff_at_utc,
@@ -1551,24 +1628,25 @@ export async function persistBookingExtension(
          confirmed_official_date_utc = COALESCE(EXCLUDED.confirmed_official_date_utc, booking_extensions.confirmed_official_date_utc),
          confirmed_at_utc = COALESCE(EXCLUDED.confirmed_at_utc, booking_extensions.confirmed_at_utc),
          api_reference = COALESCE(EXCLUDED.api_reference, booking_extensions.api_reference),
+         idempotency_key = COALESCE(EXCLUDED.idempotency_key, booking_extensions.idempotency_key),
          sync_state = COALESCE(EXCLUDED.sync_state, booking_extensions.sync_state),
          api_response_summary = COALESCE(EXCLUDED.api_response_summary, booking_extensions.api_response_summary)`,
       [
-        toStableUuid(ext.id),
-        toStableUuid(bookingId),
-        ext.extendedAt,
-        ext.previousDropoffAt,
-        ext.newDropoffAt,
-        ext.requestedNewDropoffAt ?? null,
-        ext.confirmedOfficialDate ?? null,
-        Math.round(ext.durationHours),
-        ext.amount ?? null,
+        targetId,
+        bookingUuid,
+        safeTs(ext.extendedAt),
+        safeTs(ext.previousDropoffAt),
+        safeTs(ext.newDropoffAt),
+        safeTsOrNull(ext.requestedNewDropoffAt),
+        safeTsOrNull(ext.confirmedOfficialDate),
+        Math.round(Number.isFinite(ext.durationHours) ? ext.durationHours : 0),
+        typeof ext.amount === 'number' && Number.isFinite(ext.amount) ? ext.amount : null,
         ext.currency ?? null,
         ext.status,
         ext.source,
-        ext.confirmedAt ?? null,
+        safeTsOrNull(ext.confirmedAt),
         ext.apiReference ?? null,
-        ext.recordedAt,
+        safeTs(ext.recordedAt),
         ext.note ?? null,
         ext.actor ?? null,
         ext.targetField ?? 'dropoffAt',
@@ -1584,16 +1662,9 @@ export async function persistRestoreBackup(
   customers: Customer[],
   bookings: Booking[],
 ): Promise<void> {
-  await runPersist('persistRestoreBackup', async () => {
-    const pool = getPool();
-    if (!pool) return;
-    for (const c of customers) {
-      await persistCustomer(c);
-    }
-    for (const b of bookings) {
-      await persistBooking(b);
-    }
-  });
+  if (!isDatabaseConfigured()) return;
+  await persistCustomersBatch(customers);
+  await persistBookingsBatch(bookings);
 }
 
 // ============================================================
@@ -1671,7 +1742,7 @@ export async function validatePersistentSession(
     const session = {
       user: row.full_name || 'مدير العمليات',
       role: (row.role === 'operator' ? 'operator' : 'admin') as 'admin' | 'operator',
-      createdAt: new Date(row.created_at).toISOString(),
+      createdAt: safeTs(row.created_at),
     };
     store.auth.sessions.set(rawToken, session);
     return session;

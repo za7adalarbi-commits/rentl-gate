@@ -1,14 +1,14 @@
-import type { AdvancedFilterQuery, Booking, BookingSectionKey } from '../types';
-import { computeAllSectionCounts, matchesBookingSection } from './bookingRules';
-import { deduplicateReservationsByBookingId } from './createdReservations';
-import { matchesAdvancedFilter, matchesQuickSearch } from './filters';
+import type { AdvancedFilterQuery, Booking, BookingSectionKey } from '../types.ts';
+import { computeAllSectionCounts, matchesBookingSection } from './bookingRules.ts';
+import { deduplicateReservationsByBookingId } from './createdReservations.ts';
+import { matchesAdvancedFilter, matchesQuickSearch } from './filters.ts';
 import {
   type BookingSortField,
   compareBookings,
   compareOfficialReservationOrder,
   stripRawPayloadForCache,
   verifyOrderingIntegrity,
-} from './reservationOrder';
+} from './reservationOrder.ts';
 
 const DB_NAME = 'topgun_reservations_cache_v1';
 const DB_VERSION = 1;

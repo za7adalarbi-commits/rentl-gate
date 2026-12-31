@@ -1,4 +1,4 @@
-import type { Booking, NotificationEventType, SystemNotification } from '../types';
+import type { Booking, NotificationEventType, SystemNotification } from '../types.ts';
 import {
   getEffectiveReturnDateIso,
   isBookingEligibleForPendingNotification,
@@ -8,9 +8,9 @@ import {
   isHistoricalOverdue,
   isPreviousDayOverdue,
   isTerminalExcludedFromOverdue,
-} from './bookingRules';
-import { isStrictlyCreatedReservation } from './createdReservations';
-import { formatZonedDateTime } from './time';
+} from './bookingRules.ts';
+import { isStrictlyCreatedReservation } from './createdReservations.ts';
+import { formatZonedDateTime } from './time.ts';
 
 /**
  * Builds a deterministic unique notification key so reminders and alerts are never duplicated.

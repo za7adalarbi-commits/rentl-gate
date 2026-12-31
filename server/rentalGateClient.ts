@@ -1,4 +1,4 @@
-import type { Booking, ConnectionTestResult } from '../src/types';
+import type { Booking, ConnectionTestResult } from '../src/types.ts';
 import {
   buildCreatedReservationsApiUrl,
   buildReservationsFilterApiUrl,
@@ -9,9 +9,10 @@ import {
   extractReservationRecordsPayload,
   normalizeRentalGateAnyReservation,
   normalizeRentalGateReservation,
-} from '../src/lib/createdReservations';
-import { isCancelledOrRejectedRawStatus } from '../src/lib/bookingRules';
-import { recordRentalGateMetric } from './perfMetrics';
+} from '../src/lib/createdReservations.ts';
+import { isCancelledOrRejectedRawStatus } from '../src/lib/bookingRules.ts';
+import { logger } from './logger.ts';
+import { recordRentalGateMetric } from './perfMetrics.ts';
 
 export type CircuitBreakerState = 'closed' | 'open' | 'half_open';
 
@@ -409,7 +410,18 @@ export interface FetchCreatedReservationsResult {
   skippedNonCreated: number;
   skippedInvalid: number;
   skippedCancelledOrRejected?: number;
-  errorKind?: 'auth_required' | 'forbidden' | 'rate_limited' | 'html_login_page' | 'invalid_response' | 'network_error' | 'ssrf_blocked' | 'http_error';
+  errorKind?:
+    | 'auth_required'
+    | 'forbidden'
+    | 'not_found'
+    | 'rate_limited'
+    | 'server_error'
+    | 'timeout'
+    | 'html_login_page'
+    | 'invalid_response'
+    | 'network_error'
+    | 'ssrf_blocked'
+    | 'http_error';
   error?: string;
   hint?: string;
 }
@@ -570,7 +582,11 @@ async function fetchReservationsFromRentalGate(
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 15_000);
+      const safeTimeoutMs =
+        typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+          ? Math.min(60_000, Math.max(1_000, options.timeoutMs))
+          : 15_000;
+      const timeout = setTimeout(() => controller.abort(), safeTimeoutMs);
       const reqStart = Date.now();
       try {
         const res = await fetch(pageCheck.normalized, {
@@ -589,6 +605,13 @@ async function fetchReservationsFromRentalGate(
 
         if (TRANSIENT_HTTP_STATUSES.has(res.status) && attempt < maxRetries) {
           recordRentalGateMetric(reqMs, { error: true });
+          logger.warn('rentalgate_retryable_status', {
+            pageIdx,
+            status: res.status,
+            attempt: attempt + 1,
+            maxRetries,
+            latencyMs: reqMs,
+          });
           // Drain/cancel unread body so keep-alive socket returns cleanly to the pool
           await res.body?.cancel().catch(() => {});
           const waitMs = parseRetryAfterMs(res.headers.get('retry-after'), attempt);
@@ -610,6 +633,14 @@ async function fetchReservationsFromRentalGate(
         const reqMs = Math.max(1, Date.now() - reqStart);
         const isAbort = err instanceof Error && err.name === 'AbortError';
         recordRentalGateMetric(reqMs, { error: true, timeout: isAbort });
+        logger.warn('rentalgate_fetch_exception', {
+          pageIdx,
+          attempt: attempt + 1,
+          maxRetries,
+          timeout: isAbort,
+          latencyMs: reqMs,
+          error: err,
+        });
         lastFetchErr = err;
         if (attempt < maxRetries) {
           const jitterMs = Math.floor(Math.random() * 150);
@@ -627,7 +658,7 @@ async function fetchReservationsFromRentalGate(
         ok: false,
         sourceUrl,
         endpointUsed: pageCheck.normalized,
-        httpStatus: 0,
+        httpStatus: isAbort ? 504 : 0,
         latencyMs,
         fetchedAt,
         pagesFetched,
@@ -635,7 +666,7 @@ async function fetchReservationsFromRentalGate(
         reservations: [],
         skippedNonCreated,
         skippedInvalid,
-        errorKind: 'network_error',
+        errorKind: isAbort ? 'timeout' : 'network_error',
         error: isAbort
           ? 'انتهت مهلة الاتصال بمصدر RentalGate.'
           : 'تعذر الاتصال المباشر بمصدر RentalGate من بيئة التشغيل الحالية.',
@@ -718,7 +749,46 @@ async function fetchReservationsFromRentalGate(
       };
     }
 
+    if (response.status === 404) {
+      logger.warn('rentalgate_http_404', { pageIdx, status: 404 });
+      return {
+        ok: false,
+        sourceUrl,
+        endpointUsed: pageCheck.normalized,
+        httpStatus: 404,
+        latencyMs,
+        fetchedAt,
+        pagesFetched,
+        reservations: [],
+        skippedNonCreated,
+        skippedInvalid,
+        errorKind: 'not_found',
+        error: 'مسار API المطلوب غير موجود في خادم RentalGate (404 Not Found).',
+        hint: 'تحقق من صحة رابط API الأساسي في الإعدادات ← تكامل Rental Gate.',
+      };
+    }
+
+    if (response.status >= 500) {
+      logger.error('rentalgate_server_error', { pageIdx, status: response.status });
+      return {
+        ok: false,
+        sourceUrl,
+        endpointUsed: pageCheck.normalized,
+        httpStatus: response.status,
+        latencyMs,
+        fetchedAt,
+        pagesFetched,
+        reservations: [],
+        skippedNonCreated,
+        skippedInvalid,
+        errorKind: 'server_error',
+        error: `خطأ داخلي مؤقت في خادم RentalGate (HTTP ${response.status}).`,
+        hint: 'لم تتأثر البيانات المحلية المحفوظة. أعد المحاولة بعد قليل.',
+      };
+    }
+
     if (!response.ok) {
+      logger.warn('rentalgate_http_error', { pageIdx, status: response.status });
       return {
         ok: false,
         sourceUrl,
@@ -736,6 +806,7 @@ async function fetchReservationsFromRentalGate(
     }
 
     if (!isJsonContentType(contentType)) {
+      logger.warn('rentalgate_non_json_response', { pageIdx, status: response.status, contentType });
       return {
         ok: false,
         sourceUrl,
@@ -753,9 +824,38 @@ async function fetchReservationsFromRentalGate(
       };
     }
 
-    const payload: unknown = await response.json().catch(() => null);
+    let payload: unknown = null;
+    try {
+      payload = await response.json();
+    } catch (parseErr) {
+      logger.error('rentalgate_malformed_json', {
+        pageIdx,
+        status: response.status,
+        contentType,
+        error: parseErr,
+      });
+      return {
+        ok: false,
+        sourceUrl,
+        endpointUsed: pageCheck.normalized,
+        httpStatus: response.status,
+        latencyMs,
+        fetchedAt,
+        pagesFetched,
+        reservations: [],
+        skippedNonCreated,
+        skippedInvalid,
+        errorKind: 'invalid_response',
+        error: 'تعذّر قراءة استجابة JSON من RentalGate لأنها غير مكتملة أو تالفة.',
+      };
+    }
     const extracted = extractReservationRecordsPayload(payload);
     if (!extracted) {
+      logger.warn('rentalgate_unexpected_json_shape', {
+        pageIdx,
+        status: response.status,
+        payloadType: Array.isArray(payload) ? 'array' : typeof payload,
+      });
       return {
         ok: false,
         sourceUrl,
@@ -790,9 +890,19 @@ async function fetchReservationsFromRentalGate(
           continue;
         }
       }
-      const mapped = options.strictCreatedOnly
-        ? normalizeRentalGateReservation(item)
-        : normalizeRentalGateAnyReservation(item);
+      let mapped: Booking | null = null;
+      try {
+        mapped = options.strictCreatedOnly
+          ? normalizeRentalGateReservation(item)
+          : normalizeRentalGateAnyReservation(item);
+      } catch (normErr) {
+        skippedInvalid++;
+        logger.warn('rentalgate_record_normalization_failed', {
+          pageIdx,
+          error: normErr,
+        });
+        continue;
+      }
       if (mapped) {
         const dedupKey = (mapped.bookingNumber || mapped.sourceId || mapped.id).toLowerCase();
         if (!seenBookingKeys.has(dedupKey)) {
@@ -987,18 +1097,28 @@ export async function fetchAllReservationsFromRentalGate(
         statuses: pass.statuses,
         fetchedCount: 0,
         pagesFetched: passRes.pagesFetched,
-        truncated: false,
+        truncated: true,
         ok: false,
       });
       if (passRes.httpStatus === 400) {
         continue;
       }
-      if (pass.label === 'CREATED') {
+      if (passRes.errorKind === 'auth_required' || passRes.errorKind === 'forbidden') {
         return passRes;
       }
+      if (merged.length === 0 && pass.label === 'CREATED') {
+        return passRes;
+      }
+      anyTruncated = true;
       combinedWarnings.push(
         `تعذّر إكمال سحب حجوزات ${pass.label}: ${passRes.error || 'خطأ مؤقت من المصدر.'}`,
       );
+      logger.warn('rentalgate_secondary_pass_failed_preserved_operational', {
+        pass: pass.label,
+        httpStatus: passRes.httpStatus,
+        errorKind: passRes.errorKind,
+        preservedOperationalCount: merged.length,
+      });
       continue;
     }
 

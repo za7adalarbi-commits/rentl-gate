@@ -1,4 +1,4 @@
-import { getZonedDateParts } from './time';
+import { getZonedDateParts, resolveSafeTimeZone } from './time.ts';
 
 /**
  * Maps technical API/sync/auth strings into calm, plain Arabic messages
@@ -63,8 +63,10 @@ export function humanizeSystemError(raw?: string | null): {
  * Returns a natural Arabic greeting based on the current hour in the active timezone.
  */
 export function getArabicGreeting(date: Date, timeZone = 'Asia/Riyadh'): string {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) return 'أهلاً بك';
+  const tz = resolveSafeTimeZone(timeZone);
   const hourStr = new Intl.DateTimeFormat('en-GB', {
-    timeZone,
+    timeZone: tz,
     hour: '2-digit',
     hour12: false,
   }).format(date);
@@ -78,8 +80,10 @@ export function getArabicGreeting(date: Date, timeZone = 'Asia/Riyadh'): string 
  * Returns a readable Arabic date string e.g. "الأربعاء، 30 ديسمبر 2026".
  */
 export function formatArabicFullDate(date: Date, timeZone = 'Asia/Riyadh'): string {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) return '—';
+  const tz = resolveSafeTimeZone(timeZone);
   return new Intl.DateTimeFormat('en-GB', {
-    timeZone,
+    timeZone: tz,
     calendar: 'gregory',
     numberingSystem: 'latn',
     weekday: 'long',
@@ -91,9 +95,12 @@ export function formatArabicFullDate(date: Date, timeZone = 'Asia/Riyadh'): stri
 
 /**
  * Converts a Date into a YYYY-MM-DD key inside the requested IANA timezone.
+ * Returns '' for invalid dates so callers never hit RangeError: Invalid time value.
  */
 export function toZonedDateKey(date: Date, timeZone = 'Asia/Riyadh'): string {
-  const { year, month, day } = getZonedDateParts(date, timeZone);
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) return '';
+  const tz = resolveSafeTimeZone(timeZone);
+  const { year, month, day } = getZonedDateParts(date, tz);
   return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 }
 

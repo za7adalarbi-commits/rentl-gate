@@ -10,7 +10,7 @@ import type {
   BookingStatus,
   Customer,
   ExecutionStatus,
-} from '../src/types';
+} from '../src/types.ts';
 import {
   buildPriorityActionQueue,
   computeAllSectionCounts as computeAllSectionCountsSinglePass,
@@ -26,25 +26,26 @@ import {
   isDriverDeliveredStatus,
   matchesBookingSection,
   resolveOperationalClassification,
-} from '../src/lib/bookingRules';
+} from '../src/lib/bookingRules.ts';
 import {
   CREATED_RAW_STATUS,
   CREATED_RESERVATIONS_SOURCE_URL,
   deduplicateReservationsByBookingId,
   filterCreatedReservations,
   isStrictlyCreatedReservation,
-} from '../src/lib/createdReservations';
-import { matchesAdvancedFilter, matchesQuickSearch } from '../src/lib/filters';
-import { emitUniqueNotification, reconcileBookingNotifications } from '../src/lib/notifications';
+} from '../src/lib/createdReservations.ts';
+import { matchesAdvancedFilter, matchesQuickSearch } from '../src/lib/filters.ts';
+import { emitUniqueNotification, reconcileBookingNotifications } from '../src/lib/notifications.ts';
 import {
   type BookingSortField,
   compareBookings,
   compareOfficialReservationOrder,
   computeBookingsRevision,
   stripRawPayloadForCache,
-} from '../src/lib/reservationOrder';
-import { convertArabicDigits } from '../src/lib/phone';
-import { toZonedDateKey } from '../src/lib/plainArabic';
+} from '../src/lib/reservationOrder.ts';
+import { convertArabicDigits } from '../src/lib/phone.ts';
+import { toZonedDateKey } from '../src/lib/plainArabic.ts';
+import { isValidTimeZone, resolveSafeTimeZone, toValidIsoOrNull } from '../src/lib/time.ts';
 import {
   encryptSecret,
   generateSessionToken,
@@ -54,8 +55,8 @@ import {
   timingSafeEqualStrings,
   tryDecryptSecret,
   verifyPassword,
-} from './crypto';
-import { getCachedDatabaseHealth, getPoolStats, pingDatabase } from './db';
+} from './crypto.ts';
+import { getCachedDatabaseHealth, getPoolStats, pingDatabase } from './db.ts';
 import {
   getAdminPasscode,
   getAllowedCorsOrigins,
@@ -63,9 +64,9 @@ import {
   isDatabaseConfigured,
   isProduction,
   isServerless,
-} from './env';
-import { logger } from './logger';
-import { getServerPerfSnapshot, recordApiMetric } from './perfMetrics';
+} from './env.ts';
+import { logger } from './logger.ts';
+import { getServerPerfSnapshot, recordApiMetric } from './perfMetrics.ts';
 import {
   acquireDistributedSyncLock,
   auditDatabaseDuplicates,
@@ -98,15 +99,15 @@ import {
   releaseDistributedSyncLock,
   syncNotificationsSnapshot,
   validatePersistentSession,
-} from './persistence';
+} from './persistence.ts';
 import {
   fetchAllReservationsFromRentalGate,
   fetchCreatedReservationsFromRentalGate,
   getRentalGateCircuitState,
   probeRentalGateConnection,
   validateRentalGateBaseUrl,
-} from './rentalGateClient';
-import { addAuditLog, addBookingEvent, bumpBookingsGeneration, store } from './store';
+} from './rentalGateClient.ts';
+import { addAuditLog, addBookingEvent, bumpBookingsGeneration, store } from './store.ts';
 import {
   buildSyncLookupIndexes,
   pauseSyncJob,
@@ -114,7 +115,7 @@ import {
   resumeSyncJob,
   runReconciliation,
   upsertBookingFromSource,
-} from './syncEngine';
+} from './syncEngine.ts';
 
 const BOOKING_SCOPED_NOTIFICATION_TYPES = new Set([
   'pickup_overdue',
@@ -353,13 +354,29 @@ async function runUpstreamBookingsSync(params: {
         httpStatus:
           fetchResult.httpStatus === 401 ||
           fetchResult.httpStatus === 403 ||
+          fetchResult.httpStatus === 404 ||
           fetchResult.httpStatus === 429
             ? fetchResult.httpStatus
-            : 502,
+            : fetchResult.errorKind === 'timeout'
+              ? 504
+              : 502,
         body: {
           ok: false,
+          errorCode:
+            fetchResult.errorKind === 'auth_required'
+              ? 'UPSTREAM_UNAUTHORIZED'
+              : fetchResult.errorKind === 'forbidden'
+                ? 'UPSTREAM_FORBIDDEN'
+                : fetchResult.errorKind === 'not_found'
+                  ? 'UPSTREAM_NOT_FOUND'
+                  : fetchResult.errorKind === 'rate_limited'
+                    ? 'UPSTREAM_RATE_LIMITED'
+                    : fetchResult.errorKind === 'timeout'
+                      ? 'UPSTREAM_TIMEOUT'
+                      : 'UPSTREAM_SYNC_FAILED',
           errorKind: fetchResult.errorKind,
           httpStatus: fetchResult.httpStatus,
+          upstreamStatus: fetchResult.httpStatus,
           sourceUrl: fetchResult.sourceUrl,
           endpointUsed: fetchResult.endpointUsed,
           latencyMs: fetchResult.latencyMs,
@@ -372,29 +389,29 @@ async function runUpstreamBookingsSync(params: {
       };
     }
 
-    const tz = store.settings.schedule.primaryTimezone;
+    const tz = resolveSafeTimeZone(store.settings.schedule.primaryTimezone);
     let recordsToUpsert = fetchResult.reservations;
 
     if (mode === 'month' && targetParam) {
       const monthKey = targetParam.trim().slice(0, 7);
       recordsToUpsert = recordsToUpsert.filter((b) => {
-        const createdKey = toZonedDateKey(new Date(b.createdAt), tz).slice(0, 7);
-        const pickupKey = toZonedDateKey(new Date(b.pickupAt), tz).slice(0, 7);
+        const createdKey = b.createdAt ? toZonedDateKey(new Date(b.createdAt), tz).slice(0, 7) : '';
+        const pickupKey = b.pickupAt ? toZonedDateKey(new Date(b.pickupAt), tz).slice(0, 7) : '';
         return createdKey === monthKey || pickupKey === monthKey;
       });
     } else if (mode === 'year' && targetParam) {
       const yearKey = targetParam.trim().slice(0, 4);
       recordsToUpsert = recordsToUpsert.filter((b) => {
-        const createdKey = toZonedDateKey(new Date(b.createdAt), tz).slice(0, 4);
-        const pickupKey = toZonedDateKey(new Date(b.pickupAt), tz).slice(0, 4);
+        const createdKey = b.createdAt ? toZonedDateKey(new Date(b.createdAt), tz).slice(0, 4) : '';
+        const pickupKey = b.pickupAt ? toZonedDateKey(new Date(b.pickupAt), tz).slice(0, 4) : '';
         return createdKey === yearKey || pickupKey === yearKey;
       });
     } else if (mode === 'single' && targetParam) {
       const cleanNeedle = convertArabicDigits(targetParam).trim().toLowerCase();
       const bareNeedle = cleanNeedle.replace(/^rg-/, '');
       recordsToUpsert = recordsToUpsert.filter((b) => {
-        const num = b.bookingNumber.toLowerCase();
-        const src = b.sourceId.toLowerCase();
+        const num = String(b.bookingNumber ?? '').toLowerCase();
+        const src = String(b.sourceId ?? '').toLowerCase();
         return num === cleanNeedle || num === `rg-${bareNeedle}` || num === bareNeedle || src === cleanNeedle || src === bareNeedle;
       });
       if (recordsToUpsert.length === 0) {
@@ -440,6 +457,8 @@ async function runUpstreamBookingsSync(params: {
     let added = 0;
     let updated = 0;
     let unchanged = 0;
+    let failedRecordCount = 0;
+    const recordFailureReasons: string[] = [];
     let persistedBookingRef: Booking | undefined;
     const customersById = new Map<string, typeof store.customers[number]>();
     const bookingsById = new Map<string, Booking>();
@@ -454,26 +473,42 @@ async function runUpstreamBookingsSync(params: {
         !store.syncJobs.some((j) => j.status === 'completed' && j.processedCount > 0));
     const incomingKeys = new Set<string>();
     for (const incoming of recordsToUpsert) {
-      incomingKeys.add(incoming.bookingNumber.trim().toLowerCase());
-      if (incoming.sourceId) incomingKeys.add(`src:${incoming.sourceId.trim().toLowerCase()}`);
+      try {
+        const numKey = typeof incoming?.bookingNumber === 'string' ? incoming.bookingNumber.trim().toLowerCase() : '';
+        const srcKey = typeof incoming?.sourceId === 'string' ? incoming.sourceId.trim().toLowerCase() : '';
+        if (numKey) incomingKeys.add(numKey);
+        if (srcKey) incomingKeys.add(`src:${srcKey}`);
 
-      const outcome = upsertBookingFromSource(incoming, syncIndexes, { isInitialSync });
-      if (outcome === 'added') added++;
-      else if (outcome === 'updated') updated++;
-      else unchanged++;
+        const outcome = upsertBookingFromSource(incoming, syncIndexes, { isInitialSync });
+        if (outcome === 'added') added++;
+        else if (outcome === 'updated') updated++;
+        else unchanged++;
+      } catch (recordErr) {
+        failedRecordCount++;
+        const ref = incoming?.bookingNumber || incoming?.sourceId || incoming?.id || 'unknown';
+        logger.warn('sync_single_record_failed', { bookingRef: ref, error: recordErr });
+        if (recordFailureReasons.length < 20) {
+          recordFailureReasons.push(`تعذرت معالجة الحجز (${ref}).`);
+        }
+      }
     }
 
     // Build O(N) lookup map once after upserts instead of O(N^2) scanning for 100k+ scale
     const bookingIndex = new Map<string, Booking>();
     for (const b of store.bookings) {
-      bookingIndex.set(b.bookingNumber.trim().toLowerCase(), b);
-      if (b.sourceId) bookingIndex.set(`src:${b.sourceId.trim().toLowerCase()}`, b);
+      if (!b) continue;
+      const numKey = typeof b.bookingNumber === 'string' ? b.bookingNumber.trim().toLowerCase() : '';
+      if (numKey) bookingIndex.set(numKey, b);
+      const srcKey = typeof b.sourceId === 'string' ? b.sourceId.trim().toLowerCase() : '';
+      if (srcKey) bookingIndex.set(`src:${srcKey}`, b);
     }
 
     for (const incoming of recordsToUpsert) {
+      const numKey = typeof incoming?.bookingNumber === 'string' ? incoming.bookingNumber.trim().toLowerCase() : '';
+      const srcKey = typeof incoming?.sourceId === 'string' ? incoming.sourceId.trim().toLowerCase() : '';
       const persistedBooking =
-        bookingIndex.get(incoming.bookingNumber.trim().toLowerCase()) ??
-        (incoming.sourceId ? bookingIndex.get(`src:${incoming.sourceId.trim().toLowerCase()}`) : undefined);
+        (numKey ? bookingIndex.get(numKey) : undefined) ??
+        (srcKey ? bookingIndex.get(`src:${srcKey}`) : undefined);
       if (persistedBooking) {
         persistedBookingRef = persistedBooking;
         bookingsById.set(persistedBooking.id, persistedBooking);
@@ -490,14 +525,16 @@ async function runUpstreamBookingsSync(params: {
     // On a complete, non-truncated full pull, mark absent Rental Gate records without deleting them.
     let flaggedMissingCount = 0;
     const finishedAt = new Date().toISOString();
-    if (mode === 'all' && !fetchResult.truncated && recordsToUpsert.length > 0) {
+    if (mode === 'all' && !fetchResult.truncated && recordsToUpsert.length > 0 && failedRecordCount === 0) {
       for (const b of store.bookings) {
-        if (!b.id.startsWith('rg_')) continue;
+        if (!b || !b.id?.startsWith('rg_')) continue;
         // Historical cancelled/rejected records are intentionally excluded from sync and must never be flagged missing.
         if (isCancelledOrRejectedBooking(b)) continue;
+        const bNum = typeof b.bookingNumber === 'string' ? b.bookingNumber.trim().toLowerCase() : '';
+        const bSrc = typeof b.sourceId === 'string' ? b.sourceId.trim().toLowerCase() : '';
         const present =
-          incomingKeys.has(b.bookingNumber.trim().toLowerCase()) ||
-          (b.sourceId ? incomingKeys.has(`src:${b.sourceId.trim().toLowerCase()}`) : false);
+          (bNum.length > 0 && incomingKeys.has(bNum)) ||
+          (bSrc.length > 0 && incomingKeys.has(`src:${bSrc}`));
         if (!present && !b.missingFromSourceAt) {
           b.missingFromSourceAt = finishedAt;
           bookingsById.set(b.id, b);
@@ -543,8 +580,8 @@ async function runUpstreamBookingsSync(params: {
       addedCount: added,
       updatedCount: updated,
       unchangedCount: unchanged,
-      failedCount: fetchResult.truncated ? 1 : 0,
-      failureReasons: fetchResult.warnings ?? [],
+      failedCount: failedRecordCount + (fetchResult.truncated ? 1 : 0),
+      failureReasons: [...(fetchResult.warnings ?? []), ...recordFailureReasons].slice(0, 25),
       checkpointCursor: cursor,
       pagesFetched: Math.max(1, fetchResult.pagesFetched),
     };
@@ -669,6 +706,14 @@ app.use('/api', (req, res, next) => {
 // Structured request logging, real perf metrics, Server-Timing, and zero-dep gzip compression for /api JSON
 app.use('/api', (req, res, next) => {
   const started = Date.now();
+  const inboundId = typeof req.headers['x-request-id'] === 'string' ? req.headers['x-request-id'].trim() : '';
+  const requestId = /^[A-Za-z0-9_-]{6,64}$/.test(inboundId)
+    ? inboundId
+    : crypto.randomUUID().slice(0, 12);
+  res.locals.requestId = requestId;
+  if (!res.headersSent) {
+    res.setHeader('X-Request-Id', requestId);
+  }
   const originalJson = res.json.bind(res);
   res.json = (body: unknown) => {
     const dur = Math.max(1, Date.now() - started);
@@ -708,6 +753,7 @@ app.use('/api', (req, res, next) => {
       timeout: res.statusCode === 408 || res.statusCode === 504,
     });
     logger.info('api_request', {
+      requestId,
       method: req.method,
       path: req.path,
       status: res.statusCode,
@@ -868,13 +914,25 @@ app.post(
       res.status(409).json({ error: 'تم تعيين كلمة مرور المشغل مسبقاً.' });
       return;
     }
+    const prevHash = store.auth.claimedAdminHash;
+    const prevLock = store.auth.lockEnforced;
     const passwordHash = hashPassword(parsed.data.password);
-    store.auth.claimedAdminHash = passwordHash;
-    store.auth.lockEnforced = true;
-    await persistClaimedAdminHash(passwordHash);
-
     const sessionToken = generateSessionToken();
-    await createPersistentSession(sessionToken, 'مدير العمليات', 'admin');
+    try {
+      store.auth.claimedAdminHash = passwordHash;
+      store.auth.lockEnforced = true;
+      await persistClaimedAdminHash(passwordHash);
+      await createPersistentSession(sessionToken, 'مدير العمليات', 'admin');
+    } catch (dbErr) {
+      store.auth.claimedAdminHash = prevHash;
+      store.auth.lockEnforced = prevLock;
+      logger.error('auth_claim_db_failed', { error: dbErr });
+      res.status(503).json({
+        errorCode: 'AUTH_DB_UNAVAILABLE',
+        error: 'تعذّر حفظ بيانات الحماية في قاعدة البيانات حالياً. يرجى المحاولة بعد قليل.',
+      });
+      return;
+    }
     addAuditLog('AUTH_ADMIN_CLAIMED', 'users', 'تم تفعيل حماية كلمة المرور المشفرة بـ scrypt للنظام.');
     await persistLatestAuditLog(store.auditLogs[0]);
     res.json({ ok: true, token: sessionToken, lockEnforced: true });
@@ -902,7 +960,16 @@ app.post(
       return;
     }
     const sessionToken = generateSessionToken();
-    await createPersistentSession(sessionToken, 'مدير العمليات', 'admin');
+    try {
+      await createPersistentSession(sessionToken, 'مدير العمليات', 'admin');
+    } catch (dbErr) {
+      logger.error('auth_login_session_db_failed', { error: dbErr });
+      res.status(503).json({
+        errorCode: 'AUTH_SESSION_DB_UNAVAILABLE',
+        error: 'تعذّر إنشاء الجلسة في قاعدة البيانات مؤقتاً. يرجى المحاولة مرة أخرى.',
+      });
+      return;
+    }
     addAuditLog('AUTH_LOGIN_SUCCESS', 'sessions', 'تم تسجيل دخول مدير العمليات بنجاح.');
     await persistLatestAuditLog(store.auditLogs[0]);
     res.json({ ok: true, token: sessionToken, user: 'مدير العمليات', role: 'admin' });
@@ -1020,11 +1087,12 @@ app.get(
       }
     }
 
+    const safeTz = resolveSafeTimeZone(tz);
     const chartDays = Array.from({ length: 7 }, (_, i) => {
       const dayDate = new Date(now.getTime() + (i - 3) * 86400000);
-      const key = toZonedDateKey(dayDate, tz);
+      const key = toZonedDateKey(dayDate, safeTz);
       const label = new Intl.DateTimeFormat('en-GB', {
-        timeZone: tz,
+        timeZone: safeTz,
         numberingSystem: 'latn',
         weekday: 'short',
         day: '2-digit',
@@ -1154,7 +1222,7 @@ app.get(
 app.get('/api/reservations/created', requireAuthIfEnforced, (req, res) => {
   const startMs = Date.now();
   const now = new Date();
-  const tz = store.settings.schedule.primaryTimezone;
+  const tz = resolveSafeTimeZone(store.settings.schedule.primaryTimezone);
   const todayKey = toZonedDateKey(now, tz);
 
   const search = String(req.query.search || '').trim();
@@ -1167,8 +1235,12 @@ app.get('/api/reservations/created', requireAuthIfEnforced, (req, res) => {
   const statusFilter = String(req.query.status || CREATED_RAW_STATUS).trim();
   const sortBy = String(req.query.sortBy || 'createdAt');
   const sortDir = String(req.query.sortDir || 'desc') === 'asc' ? 1 : -1;
-  const page = Math.max(1, Number(req.query.page || 1));
-  const pageSize = Math.min(200, Math.max(5, Number(req.query.pageSize || 25) || 25));
+  const parsedPage = Number(req.query.page ?? 1);
+  const page = Number.isFinite(parsedPage) ? Math.max(1, Math.floor(parsedPage)) : 1;
+  const parsedPageSize = Number(req.query.pageSize ?? 25);
+  const pageSize = Number.isFinite(parsedPageSize)
+    ? Math.min(200, Math.max(5, Math.floor(parsedPageSize)))
+    : 25;
 
   // Normalize all strictly CREATED bookings (deduplicated by Booking ID, never modifying original data)
   const allCreated = deduplicateReservationsByBookingId(
@@ -1186,8 +1258,8 @@ app.get('/api/reservations/created', requireAuthIfEnforced, (req, res) => {
   let withMissingInfo = 0;
 
   for (const b of allCreated) {
-    if (toZonedDateKey(new Date(b.createdAt), tz) === todayKey) createdToday++;
-    if (toZonedDateKey(new Date(b.pickupAt), tz) === todayKey) pickupToday++;
+    if (b.createdAt && toZonedDateKey(new Date(b.createdAt), tz) === todayKey) createdToday++;
+    if (b.pickupAt && toZonedDateKey(new Date(b.pickupAt), tz) === todayKey) pickupToday++;
     if (b.dataIntegrityIssue || !b.customerPhone) withMissingInfo++;
     const existing = uniqueCustomerMap.get(b.customerId);
     if (existing) existing.count++;
@@ -1433,7 +1505,7 @@ app.get('/api/bookings/delta', requireAuthIfEnforced, (req, res) => {
 app.get('/api/bookings', requireAuthIfEnforced, (req, res) => {
   const startMs = Date.now();
   const now = new Date();
-  const tz = store.settings.schedule.primaryTimezone;
+  const tz = resolveSafeTimeZone(store.settings.schedule.primaryTimezone);
   const weekStart = store.settings.schedule.weekStartDay;
 
   const section = (String(req.query.section || 'all') as BookingSectionKey) || 'all';
@@ -1450,12 +1522,16 @@ app.get('/api/bookings', requireAuthIfEnforced, (req, res) => {
       ? rawSortBy
       : 'official';
   const sortDir: 'asc' | 'desc' = String(req.query.sortDir || 'desc') === 'asc' ? 'asc' : 'desc';
-  const page = Math.max(1, Number(req.query.page || 1));
+  const parsedPage = Number(req.query.page ?? 1);
+  const page = Number.isFinite(parsedPage) ? Math.max(1, Math.floor(parsedPage)) : 1;
   const rawPageSize = String(req.query.pageSize || '25').trim().toLowerCase();
   const isAll = rawPageSize === 'all';
+  const parsedPageSize = Number(rawPageSize);
   const pageSize = isAll
     ? Math.min(500, Math.max(1, store.bookings.length))
-    : Math.min(200, Math.max(5, Number(rawPageSize) || 25));
+    : Number.isFinite(parsedPageSize)
+      ? Math.min(200, Math.max(5, Math.floor(parsedPageSize)))
+      : 25;
 
   let advancedFilter: AdvancedFilterQuery | null = null;
   if (typeof req.query.filter === 'string' && req.query.filter.trim()) {
@@ -1487,7 +1563,10 @@ app.get('/api/bookings', requireAuthIfEnforced, (req, res) => {
     .map((b) => stripRawPayloadForCache(withRawStatus(b)));
   const lastUpdatedAt =
     store.bookings.reduce<string | null>(
-      (acc, b) => (!acc || b.sourceUpdatedAt > acc ? b.sourceUpdatedAt : acc),
+      (acc, b) => {
+        const ts = typeof b.sourceUpdatedAt === 'string' ? b.sourceUpdatedAt : '';
+        return !acc || (ts && ts > acc) ? (ts || acc) : acc;
+      },
       null,
     ) ?? now.toISOString();
   const dataVersion = computeBookingsRevision(store.bookings);
@@ -1514,12 +1593,10 @@ app.get('/api/bookings', requireAuthIfEnforced, (req, res) => {
 app.get('/api/bookings/lookup/:bookingNumber', requireAuthIfEnforced, (req, res) => {
   const startMs = Date.now();
   const raw = convertArabicDigits(String(req.params.bookingNumber)).trim().toLowerCase();
-  const found = store.bookings.find(
-    (b) =>
-      b.bookingNumber.toLowerCase() === raw ||
-      b.bookingNumber.toLowerCase() === `rg-${raw}` ||
-      b.bookingNumber.toLowerCase().endsWith(raw),
-  );
+  const found = store.bookings.find((b) => {
+    const num = typeof b.bookingNumber === 'string' ? b.bookingNumber.toLowerCase() : '';
+    return num === raw || num === `rg-${raw}` || (raw.length > 0 && num.endsWith(raw));
+  });
   if (found) {
     res.json({
       found: true,
@@ -1630,11 +1707,19 @@ app.patch(
 
     if (parsed.data.extendHours) {
       const prevDropoff = updated.dropoffAt;
+      const prevDropoffValidIso = toValidIsoOrNull(prevDropoff);
+      if (!prevDropoffValidIso) {
+        res.status(400).json({
+          errorCode: 'INVALID_CURRENT_DROPOFF',
+          error: 'لا يمكن تمديد هذا الحجز لأن موعد التسليم الحالي غير صالح أو مفقود.',
+        });
+        return;
+      }
       if (!updated.originalDropoffAt) {
-        updated.originalDropoffAt = prevDropoff;
+        updated.originalDropoffAt = prevDropoffValidIso;
       }
       const newDropoff = new Date(
-        new Date(prevDropoff).getTime() + parsed.data.extendHours * 3600 * 1000,
+        new Date(prevDropoffValidIso).getTime() + parsed.data.extendHours * 3600 * 1000,
       ).toISOString();
       updated.dropoffAt = newDropoff;
       updated.extensionStatus = 'local_rule_extended';
@@ -1948,10 +2033,13 @@ app.post(
 
     if (parsed.data.action === 'confirm') {
       const confirmedIso = parsed.data.confirmedDate
-        ? new Date(parsed.data.confirmedDate).toISOString()
-        : targetExt.requestedNewDropoffAt ?? targetExt.newDropoffAt;
-      if (Number.isNaN(new Date(confirmedIso).getTime())) {
-        res.status(400).json({ error: 'صيغة الموعد المؤكد غير صالحة.' });
+        ? toValidIsoOrNull(parsed.data.confirmedDate)
+        : toValidIsoOrNull(targetExt.requestedNewDropoffAt ?? targetExt.newDropoffAt);
+      if (!confirmedIso) {
+        res.status(400).json({
+          errorCode: 'INVALID_CONFIRMED_DATE',
+          error: 'صيغة الموعد المؤكد غير صالحة.',
+        });
         return;
       }
 
@@ -2707,7 +2795,7 @@ app.get(
         unknownStatuses[rs] = (unknownStatuses[rs] || 0) + 1;
       }
     }
-    res.json({
+    res.status(dbAudit.degraded ? 503 : 200).json({
       ...dbAudit,
       inMemoryBookings: store.bookings.length,
       inMemoryCustomers: store.customers.length,
@@ -3136,6 +3224,21 @@ app.put(
       return;
     }
 
+    if (parsed.data.schedule?.primaryTimezone && !isValidTimeZone(parsed.data.schedule.primaryTimezone)) {
+      res.status(400).json({
+        errorCode: 'INVALID_TIMEZONE',
+        error: 'المنطقة الزمنية الأساسية غير صالحة (استخدم صيغة IANA مثل Asia/Riyadh).',
+      });
+      return;
+    }
+    if (parsed.data.schedule?.secondaryTimezone && !isValidTimeZone(parsed.data.schedule.secondaryTimezone)) {
+      res.status(400).json({
+        errorCode: 'INVALID_TIMEZONE',
+        error: 'المنطقة الزمنية الثانوية غير صالحة (استخدم صيغة IANA مثل Africa/Cairo).',
+      });
+      return;
+    }
+
     if (parsed.data.general) store.settings.general = { ...store.settings.general, ...parsed.data.general };
     if (parsed.data.schedule) store.settings.schedule = { ...store.settings.schedule, ...parsed.data.schedule };
     if (parsed.data.calling) store.settings.calling = { ...store.settings.calling, ...parsed.data.calling };
@@ -3227,19 +3330,87 @@ app.post(
 
 // Explicit JSON 404 handler for unknown /api routes
 app.use('/api/*', (req, res) => {
-  res.status(404).json({ error: `نقطة النهاية غير موجودة: ${req.method} ${req.originalUrl}` });
+  res.status(404).json({
+    errorCode: 'NOT_FOUND',
+    error: `نقطة النهاية غير موجودة: ${req.method} ${req.originalUrl}`,
+  });
 });
 
-// Global error handler — logs structured error server-side without leaking internals in production
+// Global error handler — classifies known errors cleanly and logs structured context without leaking secrets
 app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
-  if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {
-    res.status(400).json({ error: 'صيغة JSON المرسلة غير صالحة.' });
+  const requestId = typeof res.locals.requestId === 'string' ? res.locals.requestId : undefined;
+  const errObj = (err && typeof err === 'object' ? err : {}) as {
+    type?: string;
+    code?: string | number;
+    name?: string;
+    status?: number;
+  };
+
+  if (errObj.type === 'entity.parse.failed') {
+    res.status(400).json({
+      errorCode: 'INVALID_JSON',
+      error: 'صيغة JSON المرسلة غير صالحة.',
+      requestId,
+    });
     return;
   }
-  logger.error('unhandled_api_error', { method: req.method, path: req.path, error: err });
+
+  if (errObj.type === 'entity.too.large') {
+    res.status(413).json({
+      errorCode: 'PAYLOAD_TOO_LARGE',
+      error: 'حجم البيانات المرسلة أكبر من الحد المسموح به.',
+      requestId,
+    });
+    return;
+  }
+
+  logger.error('unhandled_api_error', {
+    requestId,
+    method: req.method,
+    path: req.path,
+    error: err,
+  });
+
   if (res.headersSent) return;
+
+  const pgCode = typeof errObj.code === 'string' ? errObj.code : '';
+  if (pgCode === '22P02' || pgCode === '22007' || errObj.name === 'RangeError') {
+    res.status(400).json({
+      errorCode: pgCode || 'INVALID_INPUT',
+      error: 'بيانات الطلب أو التاريخ غير صالحة.',
+      requestId,
+    });
+    return;
+  }
+  if (pgCode === '23505' || pgCode === '23503') {
+    res.status(409).json({
+      errorCode: pgCode,
+      error: 'تعارض في البيانات — قد يكون السجل موجوداً مسبقاً أو مرتبطاً بسجل آخر.',
+      requestId,
+    });
+    return;
+  }
+  if (pgCode === '57014' || pgCode === 'ETIMEDOUT' || errObj.name === 'AbortError') {
+    res.status(504).json({
+      errorCode: pgCode || 'TIMEOUT',
+      error: 'استغرق تنفيذ الطلب وقتاً أطول من المعتاد. يرجى المحاولة مرة أخرى.',
+      requestId,
+    });
+    return;
+  }
+  if (pgCode === 'ECONNREFUSED' || pgCode === 'ENOTFOUND' || pgCode === '57P01' || pgCode === '53300') {
+    res.status(503).json({
+      errorCode: pgCode,
+      error: 'تعذّر الاتصال بقاعدة البيانات مؤقتاً. يرجى المحاولة بعد قليل.',
+      requestId,
+    });
+    return;
+  }
+
   res.status(500).json({
+    errorCode: 'INTERNAL_SERVER_ERROR',
     error: 'حدث خطأ داخلي في الخادم. يرجى المحاولة مرة أخرى.',
+    requestId,
   });
 });
 

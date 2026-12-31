@@ -1,5 +1,5 @@
-import type { SystemSettings } from '../types';
-import { DEFAULT_CALLING_SETTINGS } from './phone';
+import type { SystemSettings } from '../types.ts';
+import { DEFAULT_CALLING_SETTINGS } from './phone.ts';
 
 export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   general: {

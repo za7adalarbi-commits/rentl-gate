@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import pg from 'pg';
-import { getDatabaseUrl, isServerless } from './env';
-import { logger } from './logger';
-import { recordDbMetric } from './perfMetrics';
+import { getDatabaseUrl, isServerless } from './env.ts';
+import { logger } from './logger.ts';
+import { recordDbMetric } from './perfMetrics.ts';
 
 const { Pool } = pg;
 
@@ -161,8 +161,6 @@ export async function getCachedDatabaseHealth(): Promise<{
 }
 
 const BOOTSTRAP_SCHEMA_SQL = `
-CREATE EXTENSION IF NOT EXISTS "pgcrypto";
-
 CREATE TABLE IF NOT EXISTS users (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   email TEXT NOT NULL UNIQUE,
@@ -435,16 +433,19 @@ export async function ensureSchemaInitialized(): Promise<void> {
   const pool = getPool();
   if (!pool) return;
   if (!schemaInitPromise) {
-    schemaInitPromise = pool
-      .query(BOOTSTRAP_SCHEMA_SQL)
-      .then(() => {
-        logger.info('db_schema_ready');
-      })
-      .catch((err) => {
-        schemaInitPromise = null;
-        logger.error('db_schema_init_failed', { error: err });
-        throw err;
-      });
+    schemaInitPromise = (async () => {
+      try {
+        await pool.query('CREATE EXTENSION IF NOT EXISTS "pgcrypto";');
+      } catch (extErr) {
+        logger.warn('db_pgcrypto_extension_skipped', { error: extErr });
+      }
+      await pool.query(BOOTSTRAP_SCHEMA_SQL);
+      logger.info('db_schema_ready');
+    })().catch((err) => {
+      schemaInitPromise = null;
+      logger.error('db_schema_init_failed', { error: err });
+      throw err;
+    });
   }
   await schemaInitPromise;
 }

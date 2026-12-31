@@ -1,4 +1,4 @@
-import type { Booking } from '../types';
+import type { Booking } from '../types.ts';
 
 export type BookingSortField =
   | 'official'
@@ -100,14 +100,16 @@ export function compareBookings(
       primary = hasA ? -1 : 1;
     }
   } else if (sortBy === 'bookingNumber') {
-    const aNum = /^\d+$/.test(a.bookingNumber.trim()) ? Number(a.bookingNumber.trim()) : NaN;
-    const bNum = /^\d+$/.test(b.bookingNumber.trim()) ? Number(b.bookingNumber.trim()) : NaN;
+    const aStr = String(a.bookingNumber ?? '').trim();
+    const bStr = String(b.bookingNumber ?? '').trim();
+    const aNum = /^\d+$/.test(aStr) ? Number(aStr) : NaN;
+    const bNum = /^\d+$/.test(bStr) ? Number(bStr) : NaN;
     primary =
       Number.isFinite(aNum) && Number.isFinite(bNum)
         ? (aNum - bNum) * dir
-        : a.bookingNumber.localeCompare(b.bookingNumber) * dir;
+        : aStr.localeCompare(bStr) * dir;
   } else if (sortBy === 'customerName') {
-    primary = a.customerName.localeCompare(b.customerName) * dir;
+    primary = String(a.customerName ?? '').localeCompare(String(b.customerName ?? '')) * dir;
   } else if (sortBy === 'createdAt') {
     const tA = parseTimestampMs(a.createdAt) ?? 0;
     const tB = parseTimestampMs(b.createdAt) ?? 0;
@@ -162,9 +164,11 @@ export function computeBookingsRevision(bookings: Booking[]): string {
 
   const sortedIds = bookings
     .map((b) => {
-      if (b.sourceUpdatedAt > maxUpdated) maxUpdated = b.sourceUpdatedAt;
-      if (b.createdAt > maxCreated) maxCreated = b.createdAt;
-      return `${b.id}:${b.dataFingerprint}`;
+      const updated = typeof b.sourceUpdatedAt === 'string' ? b.sourceUpdatedAt : '';
+      const created = typeof b.createdAt === 'string' ? b.createdAt : '';
+      if (updated > maxUpdated) maxUpdated = updated;
+      if (created > maxCreated) maxCreated = created;
+      return `${b.id ?? ''}:${b.dataFingerprint ?? ''}`;
     })
     .sort();
 

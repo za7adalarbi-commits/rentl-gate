@@ -1,4 +1,4 @@
-import type { SystemSettings } from '../types';
+import type { SystemSettings } from '../types.ts';
 
 const ARABIC_DIGITS = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
 const PERSIAN_DIGITS = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];

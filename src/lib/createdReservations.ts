@@ -6,7 +6,7 @@ import type {
   ReasonHistoryItem,
   RejectionInfo,
   VehicleInfo,
-} from '../types';
+} from '../types.ts';
 import {
   computeBookingFingerprint,
   isCancelledRawStatus,
@@ -14,9 +14,9 @@ import {
   isPickedUpRawStatus,
   isRejectedRawStatus,
   resolveOperationalClassification,
-} from './bookingRules';
-import { convertArabicDigits, normalizePhoneForDedup } from './phone';
-import { toZonedDateKey } from './plainArabic';
+} from './bookingRules.ts';
+import { convertArabicDigits, normalizePhoneForDedup } from './phone.ts';
+import { toZonedDateKey } from './plainArabic.ts';
 
 export const CREATED_RESERVATIONS_SOURCE_URL =
   'https://api.rentalgate.net/api/reservations/filter?page=0&size=10&statuses=CREATED';

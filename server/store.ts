@@ -14,16 +14,16 @@ import type {
   SyncJob,
   SystemNotification,
   SystemSettings,
-} from '../src/types';
-import { computeBookingFingerprint } from '../src/lib/bookingRules';
-import { reconcileBookingNotifications } from '../src/lib/notifications';
-import { DEFAULT_CALLING_SETTINGS, normalizePhoneForDedup } from '../src/lib/phone';
+} from '../src/types.ts';
+import { computeBookingFingerprint } from '../src/lib/bookingRules.ts';
+import { reconcileBookingNotifications } from '../src/lib/notifications.ts';
+import { DEFAULT_CALLING_SETTINGS, normalizePhoneForDedup } from '../src/lib/phone.ts';
 import {
   type EncryptedPayload,
   encryptSecret,
   hashPassword,
   maskToken,
-} from './crypto';
+} from './crypto.ts';
 
 export interface TopGunStoreState {
   bookings: Booking[];
