@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix Remix Remix Remix Remix Remix Remix Remix TOP GUN — Smart Booking Operations",
+  "description": "منصة TOP GUN الذكية لإدارة ومراقبة الحجوزات، مواعيد الاستلام والتسليم، التنبيهات الفورية، وتكامل Rental Gate API.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
